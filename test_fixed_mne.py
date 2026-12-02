@@ -1,0 +1,180 @@
+import copy
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+from scipy import sparse
+import torch
+from torch_geometric.data import Batch
+import yaml
+
+from model import CG, GC, OO, EX, FI, FUNCTIONAL, MASKED, Cells, HGT, VARIANTS, reconstruction_loss
+from train import run
+
+
+@pytest.fixture
+def fixture():
+    cfg = yaml.safe_load(Path(__file__).with_name('config.yaml').read_text())
+    cfg['model'].update(hidden_dim=24, dropout=0)
+    cfg['nodes'].update(gene_embedding_dim=16, hidden_dim=24)
+    cfg['mask']['probability'] = 0.5
+    cfg['training']['learning_rate'] = 0.01
+    torch.manual_seed(42)
+    torch.set_num_threads(2)
+    counts = sparse.csr_matrix([[8, 2, 1, 0, 0, 0], [0, 9, 0, 0, 2, 4]])
+    adjacency = {0: {1, 3}, 1: {0}, 3: {0, 4}, 4: {3}}
+    data = Cells(counts, np.array([[2, 2], [3, 2]]), [0, 1], adjacency, cfg)
+    return cfg, data
+
+
+@pytest.mark.parametrize('variant', VARIANTS)
+def test_fi_variants_and_disconnected_batch(fixture, variant):
+    cfg, data = fixture
+    cfg['graph']['fi_mode'], cfg['graph']['fi_relation_mode'] = VARIANTS[variant]
+    data = Cells(data.counts, data.contexts, data.rows, data.adjacency, cfg)
+    graph = data[0]
+    assert graph['cell'].num_nodes == 1
+    assert graph[CG].edge_index.tolist() == [[0, 0, 0], [0, 1, 2]]
+    assert torch.equal(graph[CG].edge_index.flip(0), graph[GC].edge_index)
+    assert 4 not in graph['gene'].gene_id
+    if variant == 'C3':
+        assert graph[OO].edge_index.tolist() == [[0, 1], [1, 0]]
+        assert graph[EX].edge_index.tolist() == [[3], [0]]
+        assert graph['gene'].status[3] == FUNCTIONAL
+    elif variant in {'C1', 'C2'}:
+        assert graph[FI].edge_index.shape[1] == (2 if variant == 'C1' else 4)
+    else:
+        assert set(graph.edge_types) == {CG, GC}
+    batch = Batch.from_data_list([graph, data[1]])
+    for a, rel, b in batch.edge_types:
+        idx = batch[a, rel, b].edge_index
+        assert torch.equal(batch[a].batch[idx[0]], batch[b].batch[idx[1]])
+    model = HGT(6, [4, 3], cfg).eval()
+    single = model(Batch.from_data_list([graph]))[0]
+    assert torch.allclose(single, model(batch)[0][:len(single)], atol=2e-6)
+    cfg['graph']['max_gg_edges'] = 0
+    assert data[0].stats[0, 3] == 0
+    assert torch.isfinite(model(Batch.from_data_list([data[0]]))[0]).all()
+
+
+def encode(model, graph):
+    genes = graph['gene']
+    return model.encode(genes.gene_id, genes.expression, genes.status,
+                        graph['cell'].context, graph.edge_index_dict)
+
+
+def test_masks_no_leakage_and_two_hops(fixture):
+    cfg, data = fixture
+    graph = data[0]
+    assert torch.equal(graph['gene'].is_target, data[0]['gene'].is_target)
+    cfg['mask']['enabled'] = False
+    unmasked = data[0]
+    cfg['mask']['enabled'] = True
+    for relation in graph.edge_types:
+        assert torch.equal(graph[relation].edge_index, unmasked[relation].edge_index)
+    assert torch.equal(graph['gene'].target, unmasked['gene'].expression[graph['gene'].is_target, 0])
+    assert graph['gene'].expression[graph['gene'].is_target].count_nonzero() == 0
+    model = HGT(6, [4, 3], cfg).eval()
+    assert not torch.equal(model.status_embedding.weight[MASKED], model.status_embedding.weight[FUNCTIONAL])
+    batch = Batch.from_data_list([graph])
+    pred = model(batch)[0]
+    batch['gene'].target += 20
+    assert torch.equal(pred, model(batch)[0])
+    before = encode(model, graph)
+    with torch.no_grad():
+        model.gene_embedding.weight[3, 0] += 5
+    assert not torch.allclose(before, encode(model, graph))
+    no_expansion = copy.deepcopy(graph)
+    no_expansion[EX].edge_index = torch.empty(2, 0, dtype=torch.long)
+    before = encode(model, no_expansion)
+    with torch.no_grad():
+        model.gene_embedding.weight[3, 0] += 5
+    assert torch.equal(before, encode(model, no_expansion))
+    before = encode(model, graph)
+    graph['gene'].expression[graph['gene'].status == 0] += 3
+    assert not torch.allclose(before, encode(model, graph))
+    one_layer_cfg = copy.deepcopy(cfg)
+    one_layer_cfg['model']['layers'] = 1
+    one_layer = HGT(6, [4, 3], one_layer_cfg).eval()
+    before = encode(one_layer, graph)
+    with torch.no_grad():
+        one_layer.gene_embedding.weight[3, 0] += 5
+    assert torch.equal(before, encode(one_layer, graph))
+
+
+def test_gradients_and_per_cell_reduction(fixture):
+    cfg, data = fixture
+    model = HGT(6, [4, 3], cfg)
+    batch = Batch.from_data_list([data[0], data[1]])
+    predictions, owner, _ = model(batch)
+    loss = reconstruction_loss(predictions, batch['gene'].target, owner, 2, cfg['loss'])
+    loss.backward()
+    for module in (model.gene_embedding, model.status_embedding, model.gene_init,
+                   model.cell_token, model.context_init, *model.layers, model.decoder):
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in module.parameters())
+    pred, target, owner = torch.tensor([1., 3., 2.]), torch.zeros(3), torch.tensor([0, 0, 1])
+    assert reconstruction_loss(pred, target, owner, 2, {'type': 'mse'}) == 4.5
+    assert reconstruction_loss(pred, target, owner, 2, {'type': 'huber', 'huber_delta': 1}) == 1.5
+
+
+def test_train_overfit_and_resume(fixture, tmp_path):
+    cfg, data = fixture
+    sparse.save_npz(tmp_path / 'counts.npz', sparse.vstack([data.counts] * 8, format='csr'))
+    pd.DataFrame({'feature_id': list('ABCDEF'), 'feature_name': list('ABCDEF')}).to_csv(
+        tmp_path / 'genes.csv', index=False)
+    pd.DataFrame({'split': ['train'] * 12 + ['validation'] * 4,
+                  'dataset_id': ['a'] * 12 + ['b'] * 4, 'tissue': ['lung', 'skin'] * 8,
+                  'disease': ['cancer'] * 16}).to_csv(tmp_path / 'cells.csv', index=False)
+    (tmp_path / 'provenance.json').write_text('{}')
+    fi = tmp_path / 'fi.tsv'
+    fi.write_text('Gene1\tGene2\nA\tB\nA\tD\nD\tE\n')
+    output = tmp_path / 'run'
+    cfg['training'].update(max_epochs=15, batch_size=4)
+    history = run(tmp_path, output, cfg, 'C3', fi, 'cpu')
+    assert history[-1]['train']['mse'] < history[0]['train']['mse'] * 0.1
+    assert np.isfinite(history[-1]['validation']['mse'])
+    cfg['training']['max_epochs'] += 1
+    resumed = run(tmp_path, output, cfg, 'C3', fi, 'cpu', resume=True)
+    assert len(resumed) == 16 and resumed[:-1] == history
+
+
+def test_metadata_selection_retains_nonmalignant_and_excludes_confirmed_gondal(tmp_path):
+    from types import SimpleNamespace
+    import json
+
+    import pyarrow as pa
+
+    from prepare import select
+
+    class Table:
+        def __init__(self, frame):
+            self.frame = frame
+            self.schema = SimpleNamespace(names=list(frame.columns))
+
+        def read(self, column_names=None, value_filter=None):
+            frame = self.frame if value_filter is None else self.frame.query(value_filter)
+            table = pa.Table.from_pandas(frame if column_names is None else frame[column_names])
+            return SimpleNamespace(concat=lambda: table) if column_names is None else iter([table])
+
+    cfg = yaml.safe_load(Path(__file__).with_name('config.yaml').read_text())
+    obs = pd.DataFrame({
+        'soma_joinid': range(7), 'dataset_id': ['a', 'a', 'a', 'b', 'g', 'x', 'b'],
+        'assay': ["10x 3' v3"] * 6 + ['10x multiome'],
+        'disease': ['melanoma', 'normal', 'normal', 'cancer', 'cancer', 'normal', 'normal'],
+        'is_primary_data': [True, True, False, True, True, True, True],
+        'cell_type': ['tumor', 'immune', 'immune', 'tumor', 'tumor', 'immune', 'immune'],
+    })
+    datasets = pd.DataFrame({
+        'dataset_id': list('abgx'), 'collection_id': list('ABGX'),
+        'collection_doi': ['', '', '10.1038/s41597-025-04381-6', ''],
+    })
+    census = {'census_data': {'homo_sapiens': SimpleNamespace(obs=Table(obs))},
+              'census_info': {'datasets': Table(datasets)}}
+    report = select(census, cfg, 'synthetic', tmp_path)
+    assert report['candidate_dataset_ids'] == ['a', 'b', 'g']
+    assert report['final_dataset_ids'] == ['a', 'b']
+    assert report['retained_assays']["10x 3' v3"] == {'cells': 3, 'datasets': 2}
+    assert set(report['gondal']['confirmed_in_candidates']) == {'g'}
+    assert set(pd.read_csv(tmp_path / 'selected_cells.csv').soma_joinid) == {0, 1, 3}
+    assert json.loads((tmp_path / 'selection_report.json').read_text())['census_release'] == 'synthetic'

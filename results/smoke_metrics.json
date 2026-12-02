@@ -1,0 +1,47 @@
+[
+  {
+    "epoch": 1,
+    "train": {
+      "cells": 13,
+      "cells_per_second": 0.6797465828177955,
+      "gene_mean_mae": 0.453393422640287,
+      "gene_mean_mse": 0.3907371667715219,
+      "loss": 2.9871051494891825,
+      "mae": 1.4693685678335338,
+      "masked_targets": 5194,
+      "mean_graph_stats": {
+        "candidate_fi": 86181.23076923077,
+        "candidate_retention_pct": 3.495000468106937,
+        "detected_genes": 2665.230769230769,
+        "directed_edges": 7640.538461538462,
+        "expansion_fi": 1689.923076923077,
+        "functional_neighbours": 1273.3076923076924,
+        "nodes": 3939.5384615384614,
+        "observed_fi": 310.0769230769231,
+        "retained_fi": 2000.0
+      },
+      "mse": 2.9871051494891825
+    },
+    "validation": {
+      "cells": 3,
+      "cells_per_second": 1.032321735465995,
+      "gene_mean_mae": 0.49658695856730145,
+      "gene_mean_mse": 0.4293504556020101,
+      "loss": 1.7622973124186199,
+      "mae": 1.1031689643859863,
+      "masked_targets": 1619,
+      "mean_graph_stats": {
+        "candidate_fi": 99420.0,
+        "candidate_retention_pct": 2.132443320492211,
+        "detected_genes": 3598.6666666666665,
+        "directed_edges": 9529.0,
+        "expansion_fi": 1668.3333333333333,
+        "functional_neighbours": 1250.3333333333333,
+        "nodes": 4850.0,
+        "observed_fi": 331.6666666666667,
+        "retained_fi": 2000.0
+      },
+      "mse": 1.7622973124186199
+    }
+  }
+]

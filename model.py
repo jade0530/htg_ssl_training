@@ -1,0 +1,205 @@
+"""Independent per-cell graph construction and masked expression reconstruction."""
+import hashlib
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+from torch.utils.data import Dataset
+from torch_geometric.data import HeteroData
+from torch_geometric.nn import HGTConv
+
+CG = ('cell', 'expresses', 'gene')
+GC = ('gene', 'rev_expresses', 'cell')
+FI = ('gene', 'functional_interaction', 'gene')
+OO = ('gene', 'fi_observed', 'gene')
+EX = ('gene', 'fi_expansion', 'gene')
+UNMASKED, MASKED, FUNCTIONAL = range(3)
+UNKNOWN_CONTEXT, MASKED_CONTEXT = range(2)
+VARIANTS = {
+    'C0': ('none', 'shared'), 'C1': ('observed_only', 'shared'),
+    'C2': ('expanded', 'shared'), 'C3': ('expanded', 'split'),
+}
+
+
+def relations(config):
+    graph = config['graph']
+    if graph['fi_mode'] == 'none':
+        return [CG, GC]
+    if graph['fi_relation_mode'] == 'shared':
+        return [CG, GC, FI]
+    return [CG, GC, OO, EX]
+
+
+class Cells(Dataset):
+    def __init__(self, counts, contexts, rows, adjacency, config, training=False):
+        self.counts = counts
+        self.contexts = contexts
+        self.rows = rows
+        self.adjacency = adjacency
+        self.config = config
+        self.training = training
+        self.seed = config['experiment']['seed']
+        self.edge_types = relations(config)
+        self.epoch = 0
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, index):
+        row = int(self.rows[index])
+        start, end = self.counts.indptr[row:row + 2]
+        ids = self.counts.indices[start:end].tolist()
+        counts = self.counts.data[start:end].astype(np.float64)
+        values = np.log1p(10000 * counts / counts.sum()).astype(np.float32)
+        detected = set(ids)
+        cfg = self.config['graph']
+        candidates = set()
+        if cfg['fi_mode'] != 'none':
+            for gene in ids:
+                for other in self.adjacency.get(gene, ()):
+                    if other in detected or cfg['fi_mode'] == 'expanded':
+                        candidates.add(tuple(sorted((gene, other))))
+        # Rank canonical pairs by a seeded hash of the pair and cell. Expression
+        # values never enter the ranking. Each retained pair costs one budget unit.
+        budget = cfg['max_gg_edges']
+        retained = candidates
+        if len(candidates) > budget:
+            retained = sorted(candidates, key=lambda pair: (
+                hashlib.blake2b(f'{self.seed}:{row}:{pair}'.encode(), digest_size=8).digest(),
+                pair,
+            ))[:budget]
+        retained = sorted(retained)
+        neighbours = sorted({gene for pair in retained for gene in pair} - detected)
+        local = {gene: position for position, gene in enumerate(ids + neighbours)}
+        edge_lists = {edge_type: [] for edge_type in self.edge_types}
+        edge_lists[CG] = [(0, i) for i in range(len(ids))]
+        edge_lists[GC] = [(i, 0) for i in range(len(ids))]
+        observed_pairs = 0
+        for a, b in retained:
+            if a in detected and b in detected:
+                edge_lists[FI if FI in edge_lists else OO].extend(
+                    [(local[a], local[b]), (local[b], local[a])]
+                )
+                observed_pairs += 1
+            elif FI in edge_lists:
+                edge_lists[FI].extend([(local[a], local[b]), (local[b], local[a])])
+            else:
+                source, target = (b, a) if a in detected else (a, b)
+                edge_lists[EX].append((local[source], local[target]))
+        rng = np.random.default_rng([self.seed, row, self.epoch + 1 if self.training else 0])
+        targets = np.empty(0, dtype=np.int64)
+        if self.config['mask']['enabled']:
+            size = max(1, round(len(ids) * self.config['mask']['probability']))
+            targets = np.sort(rng.choice(len(ids), size, replace=False))
+
+        graph = HeteroData()
+        graph['cell'].num_nodes = 1
+        context = self.contexts[row].copy()
+        for column, name in enumerate(('tissue_dropout', 'cancer_dropout')):
+            aug = self.config['augmentation'][name]
+            if self.training and aug['enabled'] and rng.random() < aug['probability']:
+                context[column] = MASKED_CONTEXT
+        graph['cell'].context = torch.as_tensor(context, dtype=torch.long).reshape(1, 2)
+        graph['gene'].gene_id = torch.tensor(ids + neighbours, dtype=torch.long)
+        graph['gene'].num_nodes = len(local)
+        graph['gene'].expression = torch.zeros(len(local), 1)
+        graph['gene'].expression[:len(ids), 0] = torch.from_numpy(values)
+        graph['gene'].expression[targets, 0] = 0
+        graph['gene'].status = torch.full((len(local),), FUNCTIONAL, dtype=torch.long)
+        graph['gene'].status[:len(ids)] = UNMASKED
+        graph['gene'].status[targets] = MASKED
+        graph['gene'].is_target = graph['gene'].status == MASKED
+        graph['gene'].target = torch.from_numpy(values[targets])
+        for edge_type, pairs in edge_lists.items():
+            graph[edge_type].edge_index = torch.tensor(pairs, dtype=torch.long).reshape(-1, 2).T.contiguous()
+        graph.stats = torch.tensor([[
+            len(ids), len(neighbours), len(candidates), len(retained), observed_pairs,
+            len(retained) - observed_pairs, 1 + len(local),
+            sum(map(len, edge_lists.values())), 100 * len(retained) / max(1, len(candidates)),
+        ]], dtype=torch.float64)
+        return graph
+
+
+def mlp(inputs, hidden, outputs):
+    return nn.Sequential(nn.Linear(inputs, hidden), nn.GELU(), nn.Linear(hidden, outputs))
+
+
+class HGT(nn.Module):
+    def __init__(self, num_genes, context_sizes, config):
+        super().__init__()
+        model = config['model']
+        hidden = model['hidden_dim']
+        embedding = config['nodes']['gene_embedding_dim']
+        self.gene_embedding = nn.Embedding(num_genes, embedding)
+        self.status_embedding = nn.Embedding(3, 16)
+        self.gene_init = mlp(embedding + 17, hidden, hidden)
+        self.cell_token = nn.Embedding(1, hidden)
+        self.tissue_embedding = nn.Embedding(context_sizes[0], 16)
+        self.disease_embedding = nn.Embedding(context_sizes[1], 16)
+        self.context_init = mlp(32, hidden, hidden)
+        metadata = (['cell', 'gene'], relations(config))
+        self.layers = nn.ModuleList(
+            HGTConv(hidden, hidden, metadata, heads=model['heads'])
+            for _ in range(model['layers'])
+        )
+        self.norms = nn.ModuleList(nn.ModuleDict({
+            name: nn.LayerNorm(hidden) if model['norm'] == 'layernorm' else nn.Identity()
+            for name in metadata[0]
+        }) for _ in self.layers)
+        if not model['residual']:
+            # In float32 sigmoid(20) is exactly 1, disabling PyG's gated skip.
+            for layer in self.layers:
+                for gate in layer.skip.values():
+                    nn.init.constant_(gate, 20)
+                    gate.requires_grad_(False)
+        self.dropout = nn.Dropout(model['dropout'])
+        self.decoder = mlp(hidden + embedding, hidden, 1)
+
+    def initialize(self, gene_id, expression, status, context):
+        gene = self.gene_init(torch.cat((
+            self.gene_embedding(gene_id), expression, self.status_embedding(status)
+        ), dim=-1))
+        cell = self.cell_token.weight + self.context_init(torch.cat((
+            self.tissue_embedding(context[:, 0]), self.disease_embedding(context[:, 1])
+        ), dim=-1))
+        return {'cell': cell, 'gene': gene}
+
+    def encode(self, gene_id, expression, status, context, edges):
+        states = self.initialize(gene_id, expression, status, context)
+        for layer, norms in zip(self.layers, self.norms):
+            messages = layer(states, edges)
+            has_input = {name: torch.zeros(len(state), dtype=torch.bool, device=state.device)
+                         for name, state in states.items()}
+            for (_, _, destination), index in edges.items():
+                has_input[destination][index[1]] = True
+            for name, state in states.items():
+                if name in messages:
+                    update = self.dropout(messages[name])
+                    update = norms[name](update)
+                    states[name] = torch.where(has_input[name][:, None], update, state)
+        return states['cell']
+
+    def forward(self, batch):
+        gene = batch['gene']
+        cells = self.encode(gene.gene_id, gene.expression, gene.status,
+                            batch['cell'].context, batch.edge_index_dict)
+        owner = gene.batch[gene.is_target]
+        target_id = gene.gene_id[gene.is_target]
+        predictions = self.decoder(torch.cat((cells[owner], self.gene_embedding(target_id)), -1))
+        return predictions.squeeze(-1), owner, target_id
+
+
+def per_cell_mean(values, owner, size):
+    totals = values.new_zeros(size).index_add_(0, owner, values.float())
+    counts = torch.bincount(owner, minlength=size)
+    return (totals / counts.clamp_min(1)).mean()
+
+
+def reconstruction_loss(predictions, targets, owner, size, config):
+    predictions = predictions.float()
+    if config['type'] == 'huber':
+        errors = F.huber_loss(predictions, targets, reduction='none', delta=config['huber_delta'])
+    else:
+        errors = (predictions - targets).square()
+    return per_cell_mean(errors, owner, size)

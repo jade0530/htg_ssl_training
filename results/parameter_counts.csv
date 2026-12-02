@@ -1,0 +1,5 @@
+variant,fi_mode,fi_relation_mode,trainable_parameters
+C0,none,shared,8259077
+C1,observed_only,shared,8275469
+C2,expanded,shared,8275469
+C3,expanded,split,8291861

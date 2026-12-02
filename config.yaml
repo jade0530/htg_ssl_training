@@ -1,0 +1,90 @@
+experiment:
+  name: fixed_mne_hgt_ssl_v03
+  seed: 42
+
+data:
+  source: cellxgene_census
+  census_version: stable
+  organism: human
+  cancer_associated_only: true
+  exclude_studies:
+    - Gondal et al.
+  assays:
+    - "10x 3' v3"
+    - "10x 3' v2"
+    - "10x 5' v2"
+    - "10x 5' v1"
+    - "10x 3' v1"
+  primary_data_only: true
+  pilot_max_cells: 50000
+  split_by: dataset_id
+  expression: log1p_cpm10000
+
+graph:
+  unit: per_cell
+  cg_bidirectional: true
+  cg_binary: true
+  fi_source: reactome
+  fi_mode: expanded
+  fi_relation_mode: split
+  expansion_hops: 1
+  max_gg_edges: 2000
+
+nodes:
+  gene_embedding_dim: 128
+  hidden_dim: 128
+  gene_init: mlp
+  observation_status_embedding: true
+  cell_token: torch_embedding
+  cell_context_init: mlp
+  use_cell_type: false
+
+model:
+  encoder: HGTConv
+  layers: 2
+  heads: 4
+  hidden_dim: 128
+  dropout: 0.1
+  residual: true
+  norm: layernorm
+
+mask:
+  enabled: true
+  probability: 0.15
+  mask_expression_only: true
+  remove_nodes: false
+  remove_edges: false
+
+augmentation:
+  tissue_dropout:
+    enabled: true
+    probability: 0.10
+  cancer_dropout:
+    enabled: true
+    probability: 0.10
+
+decoder:
+  type: gene_specific_mlp
+  use_batch_covariate: false
+
+loss:
+  type: mse
+  huber_delta: 1.0
+  reduction: per_cell_mean
+
+training:
+  optimizer: adamw
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  batch_size: 16
+  max_epochs: 20
+  gradient_clip: 1.0
+  mixed_precision: bf16
+
+evaluation:
+  fixed_validation_masks: true
+  compare_gene_mean_baseline: true
+  log_graph_statistics: true
+  log_peak_memory: true
+  check_mask_leakage: true
+  check_two_hop_propagation: true
