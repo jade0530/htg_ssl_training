@@ -1,0 +1,24 @@
+data: data/pilot
+split: validation
+held_out: true
+max_cells: 10000
+batch_size: 16
+device: auto
+seed: 42
+n_neighbors: 15
+metric: euclidean
+resolution: 1.0
+neighbor_backend: auto  # auto, sklearn (exact), or pynndescent (approximate)
+min_study_cells: 50
+min_study_cell_types: 2
+pca:
+  enabled: true
+  highly_variable_genes: 2000
+  components: 50
+missing_cell_types: ['', unknown, unassigned, unidentified, unspecified, not available, NA, N/A, cell]
+# Training data defaults to the evaluation bundle. Add training_data per model
+# when using an external evaluation bundle.
+models:
+  C3:
+    checkpoint: runs/c3/checkpoint.pt
+    fi: data/reactome/FIsInGene_04142025_with_annotations.txt

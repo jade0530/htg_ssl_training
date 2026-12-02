@@ -1,0 +1,3 @@
+model,checkpoint,checkpoint_sha256,parameters,data_split,evaluation_scope,held_out_verified,embedding_dim,seed,metric,resolution,neighbor_backend,n_neighbors,n_cells,n_annotated_cells,n_cell_types,annotation_pct,n_clusters,ari,nmi
+C3,/Users/z5155527/Documents/Codex/2026-12-02/https-github-com-orchestra-research-ai/work/smoke-c3/checkpoint.pt,eabfa107661028e8e559f10faf6700bb01d8297ceeb71954530b95e9397d482d,8291861.0,validation,held_out_datasets,True,128,42,euclidean,1.0,sklearn,3,3,3,3,100.0,1,0.0,0.0
+PCA,,,,validation,held_out_datasets,True,2,42,euclidean,1.0,sklearn,3,3,3,3,100.0,1,0.0,0.0

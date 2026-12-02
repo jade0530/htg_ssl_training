@@ -1,0 +1,33 @@
+{
+  "cell_type_ontology_ids_available": true,
+  "device": "cpu",
+  "elapsed_seconds": 7.929197790916078,
+  "evaluated_datasets": [
+    "1e6a6ef9-7ec9-4c90-bbfb-2ad3c3165fd1",
+    "5c97eeeb-7e52-44b3-b010-b832b1f5424c"
+  ],
+  "input_provenance": {
+    "census_release": "2025-11-08",
+    "pilot_seed": 42,
+    "selection_report_sha256": "f96aee379867dfac3370fca2c989471e0ba75df9178695d9370de90b0dd9a208",
+    "source_datasets": [
+      "16023185-de21-4c0d-a9c8-73abdd52d142",
+      "1e6a6ef9-7ec9-4c90-bbfb-2ad3c3165fd1",
+      "37a17b78-4864-4a42-b67b-31c00962795a",
+      "5c97eeeb-7e52-44b3-b010-b832b1f5424c",
+      "9f222629-9e39-47d0-b83f-e08d610c7479",
+      "9fddb063-056d-4202-8b8a-4b0ee531d3ce",
+      "b6b5ea88-e092-46e4-b9c5-e93b52d5c195"
+    ],
+    "split_by": "dataset_id",
+    "zero_count_rows_removed": 0
+  },
+  "peak_process_rss_bytes": 1137655808,
+  "scanpy_version": "1.13.0",
+  "training_dataset_counts": {
+    "C3": 5
+  },
+  "training_dataset_overlap": {
+    "C3": []
+  }
+}

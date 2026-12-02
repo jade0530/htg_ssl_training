@@ -1,0 +1,17 @@
+cell_id,requested_split,empty_counts,C3_unmapped_detected_gene,C3_training_dataset,included
+19008704,False,False,False,True,False
+20775923,False,False,False,True,False
+20818997,False,False,False,True,False
+58366532,False,False,False,True,False
+125532316,True,False,False,False,True
+126254954,True,False,False,False,True
+129219748,True,False,False,False,True
+141071208,False,False,False,True,False
+141158125,False,False,False,True,False
+142345157,False,False,False,True,False
+148425647,False,False,False,True,False
+148873203,False,False,False,True,False
+149255944,False,False,False,True,False
+149639151,False,False,False,True,False
+150492058,False,False,False,True,False
+151652642,False,False,False,True,False

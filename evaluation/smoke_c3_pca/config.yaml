@@ -1,0 +1,32 @@
+data: /Users/z5155527/Documents/Codex/2026-12-02/https-github-com-orchestra-research-ai/work/census-smoke-ontology
+split: validation
+held_out: true
+max_cells: 10000
+batch_size: 16
+device: cpu
+seed: 42
+n_neighbors: 15
+metric: euclidean
+resolution: 1.0
+neighbor_backend: sklearn
+min_study_cells: 50
+min_study_cell_types: 2
+pca:
+  enabled: true
+  highly_variable_genes: 2000
+  components: 50
+missing_cell_types:
+- ''
+- unknown
+- unassigned
+- unidentified
+- unspecified
+- not available
+- NA
+- N/A
+- cell
+models:
+  C3:
+    checkpoint: /Users/z5155527/Documents/Codex/2026-12-02/https-github-com-orchestra-research-ai/work/smoke-c3/checkpoint.pt
+    fi: /Users/z5155527/Documents/Codex/2026-12-02/https-github-com-orchestra-research-ai/work/reactome-v2/FIsInGene_04142025_with_annotations.txt
+    training_data: /Users/z5155527/Documents/Codex/2026-12-02/https-github-com-orchestra-research-ai/work/census-smoke
