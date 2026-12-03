@@ -1,0 +1,65 @@
+#!/bin/bash
+#PBS -N HGT_C0
+#PBS -l select=1:ncpus=4:mem=32gb:ngpus=1
+#PBS -l walltime=04:00:00
+#PBS -j oe
+
+set -eo pipefail
+cd "${PBS_O_WORKDIR:?Submit with qsub from the fixed_mne package directory}"
+
+module load python/3.11.3
+source "$HOME/mne_ssl_env/bin/activate"
+set -u
+
+data="${TRAIN_DATA:-data/pilot}"
+config="${TRAIN_CONFIG:-config.yaml}"
+output="${TRAIN_OUTPUT:-runs/c0_${PBS_JOBID:?Missing PBS job ID}}"
+batch_size="${TRAIN_BATCH_SIZE:-8}"
+
+for path in train.py "$config" "$data/counts.npz" "$data/cells.csv" "$data/genes.csv" "$data/provenance.json"; do
+    if [[ ! -r "$path" ]]; then
+        echo "Required file is missing or unreadable: $path" >&2
+        exit 1
+    fi
+done
+
+export OMP_NUM_THREADS=4
+export OPENBLAS_NUM_THREADS=4
+export MKL_NUM_THREADS=4
+
+job_config=$(mktemp)
+trap 'rm -f -- "$job_config"' EXIT
+python - "$config" "$job_config" "$batch_size" <<'PY'
+from pathlib import Path
+import sys
+
+import yaml
+
+source, destination, batch_size = sys.argv[1:]
+batch_size = int(batch_size)
+if batch_size < 1:
+    raise SystemExit("TRAIN_BATCH_SIZE must be a positive integer.")
+config = yaml.safe_load(Path(source).read_text())
+config["training"]["batch_size"] = batch_size
+Path(destination).write_text(yaml.safe_dump(config, sort_keys=False))
+PY
+
+echo "===== HGT SSL: C0 Baseline ====="
+echo "Node: $(hostname)"
+echo "Start: $(date)"
+echo "Data: $data"
+echo "Output: $output"
+echo "Batch size: $batch_size"
+python --version
+nvidia-smi
+
+set -- "$data" "$output" --config "$job_config" --variant C0 --device cuda
+if [[ -n "${TRAIN_FRACTION:-}" ]]; then
+    set -- "$@" --train-fraction "$TRAIN_FRACTION" --subsets "${TRAIN_SUBSETS:-data/subsets}"
+fi
+if [[ -n "${TRAIN_EPOCHS:-}" ]]; then
+    set -- "$@" --epochs "$TRAIN_EPOCHS"
+fi
+python -u train.py "$@"
+
+echo "Finished: $(date)"
