@@ -6,3 +6,5 @@ pandas>=2.1
 PyYAML>=6
 cellxgene-census>=1.18,<2
 pytest>=8
+scanpy>=1.11,<2
+igraph>=0.11,<2

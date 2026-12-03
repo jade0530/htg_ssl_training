@@ -32,10 +32,11 @@ def relations(config):
 
 
 class Cells(Dataset):
-    def __init__(self, counts, contexts, rows, adjacency, config, training=False):
+    def __init__(self, counts, contexts, rows, adjacency, config, training=False, cell_keys=None):
         self.counts = counts
         self.contexts = contexts
         self.rows = rows
+        self.cell_keys = cell_keys
         self.adjacency = adjacency
         self.config = config
         self.training = training
@@ -48,6 +49,7 @@ class Cells(Dataset):
 
     def __getitem__(self, index):
         row = int(self.rows[index])
+        cell_key = row if self.cell_keys is None else int(self.cell_keys[row])
         start, end = self.counts.indptr[row:row + 2]
         ids = self.counts.indices[start:end].tolist()
         counts = self.counts.data[start:end].astype(np.float64)
@@ -66,7 +68,7 @@ class Cells(Dataset):
         retained = candidates
         if len(candidates) > budget:
             retained = sorted(candidates, key=lambda pair: (
-                hashlib.blake2b(f'{self.seed}:{row}:{pair}'.encode(), digest_size=8).digest(),
+                hashlib.blake2b(f'{self.seed}:{cell_key}:{pair}'.encode(), digest_size=8).digest(),
                 pair,
             ))[:budget]
         retained = sorted(retained)
@@ -87,7 +89,7 @@ class Cells(Dataset):
             else:
                 source, target = (b, a) if a in detected else (a, b)
                 edge_lists[EX].append((local[source], local[target]))
-        rng = np.random.default_rng([self.seed, row, self.epoch + 1 if self.training else 0])
+        rng = np.random.default_rng([self.seed, cell_key, self.epoch + 1 if self.training else 0])
         targets = np.empty(0, dtype=np.int64)
         if self.config['mask']['enabled']:
             size = max(1, round(len(ids) * self.config['mask']['probability']))

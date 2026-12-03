@@ -22,7 +22,7 @@ FI_RELEASE = 'FIsInGene_04142025_with_annotations.txt.zip'
 FI_URL = 'https://reactome.org/download/tools/ReactomeFIs/' + FI_RELEASE
 OBS = ['soma_joinid', 'dataset_id', 'donor_id', 'tissue', 'tissue_ontology_term_id',
        'disease', 'disease_ontology_term_id', 'assay', 'assay_ontology_term_id',
-       'cell_type', 'is_primary_data', 'raw_sum', 'nnz']
+       'cell_type', 'cell_type_ontology_term_id', 'is_primary_data', 'raw_sum', 'nnz']
 
 
 def write_json(path, value):
@@ -156,6 +156,8 @@ def select(census, cfg, release, output):
             'Census release manifest metadata cannot establish absence of subject or source-cohort overlap with Gondal et al.',
         ],
         'split_by': split_column, 'pilot_seed': seed,
+        'validation_dataset_ids': sorted(grouping[grouping.isin(validation)].index),
+        'primary_data_only': data['primary_data_only'],
         'pilot_counts': sample.groupby('split').size().to_dict(),
     }
     sample.to_csv(output / 'selected_cells.csv', index=False)

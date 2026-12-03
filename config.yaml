@@ -17,6 +17,8 @@ data:
     - "10x 3' v1"
   primary_data_only: true
   pilot_max_cells: 50000
+  train_fraction: null  # Use 0.01 for the first manifest-based training run.
+  subsets_dir: data/subsets
   split_by: dataset_id
   expression: log1p_cpm10000
 

@@ -45,3 +45,88 @@ The normalization denominator is calculated from the full raw library before mas
 - [Reactome FI downloads](https://reactome.org/download-data/)
 - [Gondal et al. data descriptor](https://www.nature.com/articles/s41597-025-04381-6)
 - [Orchestra Research ML Training Recipes](https://github.com/orchestra-research/AI-research-SKILLs)
+
+## Frozen cell-type clustering evaluation
+
+Install the current requirements, then run this from the package directory. Paths in the evaluation YAML are relative to your working directory.
+
+```bash
+python -m pip install -r requirements.txt
+python cluster_eval.py --config clustering.yaml --output evaluation/c3_and_pca
+```
+
+The example evaluates C3 and PCA on the validation rows of the prepared pilot. Set `pca.enabled: false` to evaluate only C3. To compare all four checkpoints and PCA, copy `clustering.yaml` to `clustering_all.yaml` and replace its `models` mapping with the following block. Use your actual checkpoint paths.
+
+```yaml
+models:
+  C0: {checkpoint: runs/c0/checkpoint.pt}
+  C1: {checkpoint: runs/c1/checkpoint.pt, fi: data/reactome/FIsInGene_04142025_with_annotations.txt}
+  C2: {checkpoint: runs/c2/checkpoint.pt, fi: data/reactome/FIsInGene_04142025_with_annotations.txt}
+  C3: {checkpoint: runs/c3/checkpoint.pt, fi: data/reactome/FIsInGene_04142025_with_annotations.txt}
+```
+
+```bash
+python cluster_eval.py --config clustering_all.yaml --output evaluation/c0_c3_and_pca
+python -m pytest -q
+```
+
+A checkpoint uses its own FI and graph settings. Its original training bundle is required to verify the gene order, reconstruct training-only context vocabularies, and identify training datasets. If you are evaluating a separate prepared bundle, point `data` to that bundle and set `training_data` under each checkpoint that used different inputs. With `held_out: true`, a dataset present in any included checkpoint's training split is excluded. This verifies held-out dataset IDs. Distinct dataset IDs can still share studies, donors or source material.
+
+All methods use a common cell manifest. If a detected gene is absent from any checkpoint vocabulary, that cell is excluded from all methods and the reason is logged. An unfamiliar tissue or disease uses the model's reserved unknown context. A fixed random subsample is drawn from the eligible intersection. Cell-type labels are read only for annotation coverage, scores, study reporting and figures. The updated Census preparer retains `cell_type_ontology_term_id` where available. Older bundles may provide only the label string. Scores use the trimmed label string without cross-study ontology harmonization.
+
+The HGT encoder runs on full observed expression with masking and metadata dropout disabled. For PCA, library-size normalization uses the full raw library. The highest-variance genes on the sparse log-normalized scale are selected from the shared vocabulary, including zero entries in the variance calculation. Centered ARPACK PCA uses up to 50 components and records selected gene IDs and effective dimensionality. HGT vectors go directly to the neighbour graph.
+
+Both methods use the same seeded Scanpy neighbourhood and Leiden settings. By default, Scanpy chooses the neighbour backend from the problem size. Use `pynndescent` to request approximate nearest neighbours or `sklearn` to request exact neighbours. The effective neighbour count is capped for small samples and is logged. Leiden uses the igraph backend on the undirected neighbourhood graph. UMAP is calculated from that graph for display. [Scanpy neighbours](https://scanpy.readthedocs.io/en/stable/api/generated/scanpy.pp.neighbors.html) · [Scanpy Leiden](https://scanpy.readthedocs.io/en/stable/api/generated/scanpy.tl.leiden.html)
+
+`embeddings.h5ad` stores aligned embeddings, metadata, UMAP coordinates and assignments for every evaluated method. `metrics.csv` contains global ARI, arithmetic-average NMI and coverage. Scores are blank when fewer than two usable types are present. `metrics_by_study.csv` scores independently clustered studies that meet the configured size and annotation diversity thresholds. `study_macro_average.csv` gives each eligible study equal weight. Global clustering can reflect tissue, disease, assay or dataset composition. ARI/NMI measure agreement with the supplied annotations, and ICI response was not evaluated.
+
+### Verified evaluation run
+
+`evaluation/smoke_c3_pca` contains the CPU run using the existing C3 checkpoint and the same three held-out Census cells for C3 and PCA. The cells come from two dataset IDs and have three distinct labels. Each method produced one Leiden cluster, giving ARI and NMI of 0.0. No dataset met the within-study size threshold. This fixture verifies inference and file generation and is too small to compare representation quality. Scanpy 1.13.0 and igraph 1.0.0 were used. The checkpoint and raw counts are referenced by the run configuration and stored separately in the original workspace.
+
+## Nested CELLxGENE pretraining scales
+
+Run from the package directory after the original `prepare.py select data/selection`
+step. Generate the six ordered manifests using metadata from the pinned release.
+
+```bash
+python subsets.py generate data/selection data/subsets --seed 42
+python subsets.py fetch data/subsets data/train_1pct --fraction 0.01
+python train.py data/train_1pct runs/c0_1pct_smoke --variant C0 --train-fraction 0.01 \
+    --subsets data/subsets --epochs 1
+```
+
+On Katana the C0 PBS script accepts the same selection through environment
+variables. Set the walltime for the intended number of epochs in your copy
+of the PBS script before submitting.
+
+```bash
+qsub -v TRAIN_DATA=data/train_1pct,TRAIN_FRACTION=0.01,TRAIN_EPOCHS=1 katana_train_c0.pbs
+```
+
+Generation reuses the exact filtered dataset pool and the original split
+groups. It preserves the original pilot's validation cells, even though the
+training denominator now includes all eligible cells in the training groups.
+The study key comes from the selection (`dataset_id` by default,
+`collection_id` when configured before selection). Empty-library training cells
+are ineligible for expression reconstruction. Counts are rounded up to whole
+cells. One randomly ordered cell per study gets an early slot, then cells are
+interleaved by their within-study sampling quantile so larger groups contribute
+proportionally. The `soma_joinid` order is seeded and independent of metadata
+query order. Each fraction is a prefix of a single ordering. No cell-type labels
+are consulted.
+
+The training loader reads the requested manifest and validates its cell IDs,
+dataset IDs, split and Census release. In manifest mode, mask and FI tie-break
+seeds use `soma_joinid` so they stay stable across cached row layouts. All fractions
+use the same tissue and disease context vocabulary from eligible training metadata.
+The default `data.train_fraction: null` retains support for earlier pilot bundles.
+Use the same training seed for comparable validation masks.
+
+To reuse an earlier sparse bundle, pass `--cache data/pilot` to `subsets.py fetch`.
+Repeat `--cache` for additional bundles, including a prior fraction. The fetcher
+queries Census raw expression only for requested IDs missing from all supplied
+caches. Every prepared fraction includes the shared validation rows. The
+manifest-generation step reads metadata only. Fetch and training still use
+the existing in-memory sparse bundle format. Provision RAM and storage for the
+chosen fraction, especially at the larger scales.

@@ -15,16 +15,18 @@ import yaml
 
 from model import Cells, HGT, VARIANTS, per_cell_mean, reconstruction_loss
 from prepare import reactome, write_json
+from subsets import get_manifest_rows, manifest_path
 
 STATS = ('detected_genes', 'functional_neighbours', 'candidate_fi', 'retained_fi',
          'observed_fi', 'expansion_fi', 'nodes', 'directed_edges', 'candidate_retention_pct')
 
 
-def context_encoding(cells, train_rows):
+def context_encoding(cells, train_rows, fixed_vocabulary=None):
     codes, vocabularies = [], {}
     for column in ('tissue', 'disease'):
         series = cells.get(column, pd.Series('', index=cells.index)).fillna('').astype(str)
-        vocab = {value: i for i, value in enumerate(sorted(set(series.iloc[train_rows]) - {''}), 2)}
+        vocab = (fixed_vocabulary[column] if fixed_vocabulary is not None else
+                 {value: i for i, value in enumerate(sorted(set(series.iloc[train_rows]) - {''}), 2)})
         codes.append(series.map(vocab).fillna(0).to_numpy(dtype=np.int64))
         vocabularies[column] = vocab
     return np.column_stack(codes), vocabularies
@@ -128,14 +130,27 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
     train_rows, val_rows = (np.flatnonzero(cells.split == split) for split in ('train', 'validation'))
     if min(len(train_rows), len(val_rows)) == 0 or len(train_rows) + len(val_rows) != len(cells):
         raise ValueError('Every cell must belong to one nonempty train or validation split.')
+    data_cfg = cfg.get('data', {})
+    fraction = data_cfg.get('train_fraction')
+    cell_keys, fixed_vocabulary, manifest_files = None, None, []
+    if fraction is not None:
+        directory = Path(data_cfg.get('subsets_dir', 'data/subsets'))
+        manifest_files = [manifest_path(directory, fraction), directory / 'validation.csv',
+                          directory / 'manifest_info.json']
+        info = json.loads(manifest_files[-1].read_text())
+        if info['census_release'] != json.loads(files[3].read_text()).get('census_release'):
+            raise ValueError('Manifest and prepared counts must use the same Census release.')
+        train_rows, val_rows = get_manifest_rows(cells, directory, fraction)
+        fixed_vocabulary = info['context_vocabularies']
+        cell_keys = cells.soma_joinid.to_numpy(dtype=np.int64)
     if set(cells.dataset_id.iloc[train_rows]) & set(cells.dataset_id.iloc[val_rows]):
         raise ValueError('Dataset IDs overlap across splits.')
     if graph['fi_mode'] != 'none' and fi is None:
         raise ValueError('Provide a versioned Reactome FI file with --fi.')
     adjacency, fi_info = reactome(fi, genes) if graph['fi_mode'] != 'none' else ({}, None)
-    contexts, vocabulary = context_encoding(cells, train_rows)
-    train_set = Cells(counts, contexts, train_rows, adjacency, cfg, training=True)
-    val_set = Cells(counts, contexts, val_rows, adjacency, cfg)
+    contexts, vocabulary = context_encoding(cells, train_rows, fixed_vocabulary)
+    train_set = Cells(counts, contexts, train_rows, adjacency, cfg, training=True, cell_keys=cell_keys)
+    val_set = Cells(counts, contexts, val_rows, adjacency, cfg, cell_keys=cell_keys)
     baseline = gene_mean(counts, train_rows).to(device)
     torch.manual_seed(seed)
     network = HGT(len(genes), [len(values) + 2 for values in vocabulary.values()], cfg).to(device)
@@ -143,7 +158,7 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
                                   weight_decay=training['weight_decay'])
     parameters = sum(p.numel() for p in network.parameters() if p.requires_grad)
     hashes = {}
-    for path in files:
+    for path in [*files, *manifest_files]:
         with path.open('rb') as handle:
             hashes[path.name] = hashlib.file_digest(handle, 'sha256').hexdigest()
     provenance = {'inputs_sha256': hashes, 'reactome': fi_info, 'device': str(device),
@@ -151,6 +166,9 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
                   'torch': str(torch.__version__)}
     signature = copy.deepcopy(cfg)
     signature['training'].pop('max_epochs')
+    if fraction is None:
+        for key in ('train_fraction', 'subsets_dir'):
+            signature.get('data', {}).pop(key, None)
     output.mkdir(parents=True, exist_ok=resume)
     checkpoint = output / 'checkpoint.pt'
     history = []
@@ -174,7 +192,9 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
         history.append(result)
         temporary = checkpoint.with_suffix('.tmp')
         torch.save({'config': signature, 'model': network.state_dict(), 'optimizer': optimizer.state_dict(),
-                    'history': history, 'input_hashes': hashes, 'fi': fi_info}, temporary)
+                    'history': history, 'input_hashes': hashes, 'fi': fi_info,
+                    'context_vocabularies': vocabulary,
+                    'training_datasets': sorted(cells.dataset_id.iloc[train_rows].unique())}, temporary)
         temporary.replace(checkpoint)
         write_json(output / 'metrics.json', history)
         print(f"epoch {epoch + 1}: train MSE {train_scores['mse']:.5f}, "
@@ -192,10 +212,16 @@ def main():
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--epochs', type=int)
+    parser.add_argument('--train-fraction', type=float)
+    parser.add_argument('--subsets', type=Path)
     cli = parser.parse_args()
     cfg = yaml.safe_load(cli.config.read_text())
     if cli.epochs is not None:
         cfg['training']['max_epochs'] = cli.epochs
+    if cli.train_fraction is not None:
+        cfg['data']['train_fraction'] = cli.train_fraction
+    if cli.subsets is not None:
+        cfg['data']['subsets_dir'] = str(cli.subsets)
     run(cli.data, cli.output, cfg, cli.variant, cli.fi, cli.device, cli.resume)
 
 

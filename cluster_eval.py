@@ -65,7 +65,9 @@ def load_checkpoint(variant, spec, default_data, device):
     rows = np.flatnonzero(cells.split == 'train')
     if not len(rows):
         raise ValueError(f'{variant} has no verified training rows.')
-    _, vocab = context_encoding(cells, rows)
+    vocab = state.get('context_vocabularies')
+    if vocab is None:
+        _, vocab = context_encoding(cells, rows)
     adjacency = {}
     if graph['fi_mode'] != 'none':
         adjacency, fi_info = reactome(Path(spec['fi']), genes)
@@ -79,7 +81,7 @@ def load_checkpoint(variant, spec, default_data, device):
     return {
         'model': model.eval().to(device), 'config': config, 'adjacency': adjacency,
         'vocabulary': vocab, 'gene_ids': pd.Index(genes.feature_id),
-        'training_datasets': set(cells.dataset_id.iloc[rows].astype(str)),
+        'training_datasets': set(state.get('training_datasets', cells.dataset_id.iloc[rows].astype(str))),
         'checkpoint': str(path), 'checkpoint_sha256': sha256(path),
         'parameters': sum(p.numel() for p in model.parameters() if p.requires_grad),
     }
@@ -125,7 +127,8 @@ def extract(counts, cells, rows, method, batch_size, device):
     for i, column in enumerate(('tissue', 'disease')):
         if column in cells:
             context[:, i] = cells[column].map(method['vocabulary'][column]).fillna(0).to_numpy()
-    dataset = Cells(aligned, context, rows, method['adjacency'], config)
+    cell_keys = cells.soma_joinid.to_numpy(dtype=np.int64) if config.get('data', {}).get('train_fraction') is not None else None
+    dataset = Cells(aligned, context, rows, method['adjacency'], config, cell_keys=cell_keys)
     embeddings = np.empty((len(rows), config['model']['hidden_dim']), dtype=np.float32)
     cursor = 0
     for batch in DataLoader(dataset, batch_size=batch_size, shuffle=False):
