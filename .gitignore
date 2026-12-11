@@ -1,0 +1,27 @@
+# Generated Census data and transfer packages
+/data/cancer_v2/
+/data/selection/
+/data/reactome/
+/data/smoke/
+/data/pilot/
+/data/train_*pct*/
+/data/subsets/train_*.csv
+!/data/subsets/train_1pct.csv
+/data_v2/
+/cancer_v2_*_manifests.tar.gz
+counts.npz
+
+# Training checkpoints and generated results
+/run/
+/runs/
+/outputs/
+/embedding_evaluation/
+*.pt
+*.pth
+*.ckpt
+
+# Local environment and caches
+/.venv/
+__pycache__/
+.pytest_cache/
+.DS_Store
