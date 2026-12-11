@@ -23,9 +23,9 @@ source manifests before holdouts and splitting. Cell-type labels do not enter
 selection.
 
 Both assay scopes use the same collection assignment and the same 10,000
-validation cells drawn from the 10x pilot. The Katana C0 script defaults to
-the pilot's 1% training fraction and checks the shared split and expression
-bundle before starting training. Follow the [Cancer v2 cohort and pilot
+validation cells drawn from the 10x pilot. The Katana script defaults to
+C0-B with up to 512 visible genes per cell on the pilot's 50% training fraction.
+It checks the shared split and expression bundle before starting training. Follow the [Cancer v2 cohort and pilot
 instructions](cancer_v2/README.md) for the exact paths and commands.
 
 ## Archived v0 data selection and pilot
@@ -48,7 +48,15 @@ Each pilot uses disjoint datasets by default. Set `data.split_by: collection_id`
 
 Reuse the same prepared pilot and seed across C0–C3. Choose the structure with `--variant C0`, `C1`, `C2`, or `C3` and provide a new run directory for each. C0 has only cell–gene edges, C1 adds observed–observed FI, C2 adds bidirectional one-hop expansion under a shared FI relation, and C3 adds one-hop neighbour-to-observed FI under a separate relation. All variants share the same binary, bidirectional cell–gene topology. The FI budget counts unique undirected pairs before their conversion to directed entries. A seeded hash orders pairs when a cell exceeds the budget. The FI file may contain exact stable IDs or unambiguous Census gene symbols. Mapping coverage and the source file hash go into each run record.
 
-The only training objective is per-cell masked reconstruction, with MSE or Huber selected by YAML. The gene-mean reference uses training detections only, with a pooled detected-expression mean for unseen genes. GPU training uses CUDA BF16 autocast where supported and otherwise uses FP32. CPU training uses FP32.
+Use `--variant C0-B` for random visible-gene sparsification on the C0
+cell–gene topology. C0-B removes the reconstruction targets and their incident
+edges, then samples up to 512 of the remaining detected genes without
+replacement. The decoder receives the removed targets' IDs separately.
+Sampling uses the experiment seed and cell ID, changes with the training
+epoch, and stays fixed for validation. Unmasked embedding extraction keeps
+the same budget. See the [Cancer v2 Katana workflow](cancer_v2/README.md#freeze-splits-and-prepare-the-50-pilot).
+
+The training objective is per-cell expression reconstruction, with MSE or Huber selected by YAML. The gene-mean reference uses training detections only, with a pooled detected-expression mean for unseen genes. GPU training uses CUDA BF16 autocast where supported and otherwise uses FP32. CPU training uses FP32.
 
 The normalization denominator is calculated from the full raw library before masking. The encoder receives neither raw library size nor reconstruction targets. A change to raw counts can still indirectly alter visible normalized values through their shared denominator. Inverting the log transform reveals that the visible and masked normalized abundances sum to 10,000. With one masked gene, this determines its target from the visible features alone. With several masked genes, it constrains their sum. The masking test holds visible normalized features fixed and changes only the separate target to check for direct target access.
 
@@ -102,7 +110,7 @@ Both methods use the same seeded Scanpy neighbourhood and Leiden settings. By de
 ## Nested CELLxGENE pretraining scales
 
 For Cancer v2, generate the fraction manifests from the
-[malignant MONDO cohort](cancer_v2/README.md#freeze-splits-and-prepare-the-1-pilot).
+[malignant MONDO cohort](cancer_v2/README.md#freeze-splits-and-prepare-the-50-pilot).
 The commands below reproduce the archived v0 pipeline.
 Run from the package directory after the original `prepare.py select data/selection`
 step. Generate the six ordered manifests using metadata from the pinned release.

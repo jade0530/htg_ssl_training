@@ -16,9 +16,11 @@ OO = ('gene', 'fi_observed', 'gene')
 EX = ('gene', 'fi_expansion', 'gene')
 UNMASKED, MASKED, FUNCTIONAL = range(3)
 UNKNOWN_CONTEXT, MASKED_CONTEXT = range(2)
+C0_B_GENE_BUDGET = 512
 VARIANTS = {
     'C0': ('none', 'shared'), 'C1': ('observed_only', 'shared'),
     'C2': ('expanded', 'shared'), 'C3': ('expanded', 'split'),
+    'C0-B': ('none', 'shared'),
 }
 
 
@@ -38,6 +40,11 @@ class Cells(Dataset):
         self.rows = rows
         self.cell_keys = cell_keys
         self.normalize_visible = normalize_visible
+        self.visible_gene_budget = config['graph'].get('visible_gene_budget')
+        if self.visible_gene_budget is not None and (
+                type(self.visible_gene_budget) is not int or self.visible_gene_budget < 1
+                or config['graph']['fi_mode'] != 'none' or normalize_visible):
+            raise ValueError('Visible-gene sampling requires a positive integer budget and a per-cell graph without FI.')
         self.adjacency = adjacency
         self.config = config
         self.training = training
@@ -55,6 +62,28 @@ class Cells(Dataset):
         ids = self.counts.indices[start:end].tolist()
         counts = self.counts.data[start:end].astype(np.float64)
         values = np.log1p(10000 * counts / counts.sum()).astype(np.float32)
+        detected_count = len(ids)
+        seed = [self.seed, cell_key, self.epoch + 1 if self.training else 0]
+        rng = np.random.default_rng(seed)
+        targets = np.empty(0, dtype=np.int64)
+        if self.config['mask']['enabled']:
+            size = max(1, round(detected_count * self.config['mask']['probability']))
+            targets = np.sort(rng.choice(detected_count, size, replace=False))
+
+        if self.visible_gene_budget is not None:
+            gene_ids = np.asarray(ids, dtype=np.int64)
+            target_ids = gene_ids[targets]
+            target_values = values[targets]
+            visible = np.ones(detected_count, dtype=bool)
+            visible[targets] = False
+            positions = np.flatnonzero(visible)
+            if len(positions) > self.visible_gene_budget:
+                # Keep the mask and context-dropout draws comparable to baseline C0.
+                sampler = np.random.default_rng([*seed, 1])
+                positions = np.sort(sampler.choice(positions, self.visible_gene_budget, replace=False))
+            ids = gene_ids[positions].tolist()
+            values = values[positions]
+
         detected = set(ids)
         cfg = self.config['graph']
         candidates = set()
@@ -90,11 +119,6 @@ class Cells(Dataset):
             else:
                 source, target = (b, a) if a in detected else (a, b)
                 edge_lists[EX].append((local[source], local[target]))
-        rng = np.random.default_rng([self.seed, cell_key, self.epoch + 1 if self.training else 0])
-        targets = np.empty(0, dtype=np.int64)
-        if self.config['mask']['enabled']:
-            size = max(1, round(len(ids) * self.config['mask']['probability']))
-            targets = np.sort(rng.choice(len(ids), size, replace=False))
 
         graph = HeteroData()
         graph['cell'].num_nodes = 1
@@ -117,16 +141,21 @@ class Cells(Dataset):
                     np.log1p(10000 * visible_counts / visible_counts.sum()).astype(np.float32)
                 )
             graph['cell'].bank_row = torch.tensor([index])
-        graph['gene'].expression[targets, 0] = 0
         graph['gene'].status = torch.full((len(local),), FUNCTIONAL, dtype=torch.long)
         graph['gene'].status[:len(ids)] = UNMASKED
-        graph['gene'].status[targets] = MASKED
-        graph['gene'].is_target = graph['gene'].status == MASKED
-        graph['gene'].target = torch.from_numpy(values[targets])
+        if self.visible_gene_budget is None:
+            graph['gene'].expression[targets, 0] = 0
+            graph['gene'].status[targets] = MASKED
+            graph['gene'].is_target = graph['gene'].status == MASKED
+            graph['gene'].target = torch.from_numpy(values[targets])
+        else:
+            graph['cell'].target_gene_id = torch.from_numpy(target_ids)
+            graph['cell'].target_expression = torch.from_numpy(target_values)
+            graph['cell'].target_count = torch.tensor([len(target_ids)], dtype=torch.long)
         for edge_type, pairs in edge_lists.items():
             graph[edge_type].edge_index = torch.tensor(pairs, dtype=torch.long).reshape(-1, 2).T.contiguous()
         graph.stats = torch.tensor([[
-            len(ids), len(neighbours), len(candidates), len(retained), observed_pairs,
+            detected_count, len(neighbours), len(candidates), len(retained), observed_pairs,
             len(retained) - observed_pairs, 1 + len(local),
             sum(map(len, edge_lists.values())), 100 * len(retained) / max(1, len(candidates)),
         ]], dtype=torch.float64)
@@ -196,8 +225,14 @@ class HGT(nn.Module):
         gene = batch['gene']
         cells = self.encode(gene.gene_id, gene.expression, gene.status,
                             batch['cell'].context, batch.edge_index_dict)
-        owner = gene.batch[gene.is_target]
-        target_id = gene.gene_id[gene.is_target]
+        target_store = batch['cell']
+        if 'target_gene_id' in target_store:
+            target_id = target_store.target_gene_id
+            owner = torch.arange(len(cells), device=cells.device).repeat_interleave(
+                target_store.target_count, output_size=target_id.numel())
+        else:
+            owner = gene.batch[gene.is_target]
+            target_id = gene.gene_id[gene.is_target]
         return self.decode(cells, owner, target_id), owner, target_id
 
     def decode(self, cells, owner, target_id):

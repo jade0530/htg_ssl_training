@@ -1,6 +1,6 @@
 #!/bin/bash
-#PBS -N C0_CancerV2_10x
-#PBS -l select=1:ncpus=4:mem=32gb:ngpus=1
+#PBS -N C0B_10x_50pct
+#PBS -l select=1:ncpus=4:mem=112gb:ngpus=1
 #PBS -l walltime=04:00:00
 #PBS -j oe
 
@@ -11,11 +11,11 @@ module load python/3.11.3
 source "$HOME/mne_ssl_env/bin/activate"
 set -u
 
-data="${TRAIN_DATA:-data/cancer_v2/train_1pct}"
+data="${TRAIN_DATA:-data/cancer_v2/train_50pct}"
 subsets="${TRAIN_SUBSETS:-data/cancer_v2/shared_split/pilot_10x}"
-fraction="${TRAIN_FRACTION:-0.01}"
+fraction="${TRAIN_FRACTION:-0.50}"
 config="${TRAIN_CONFIG:-config.yaml}"
-output="${TRAIN_OUTPUT:-runs/c0_${PBS_JOBID:?Missing PBS job ID}}"
+output="${TRAIN_OUTPUT:-runs/c0b_${PBS_JOBID:?Missing PBS job ID}}"
 batch_size="${TRAIN_BATCH_SIZE:-8}"
 
 for path in train.py subsets.py "$config" "$data/counts.npz" "$data/cells.csv" "$data/genes.csv" "$data/provenance.json"; do
@@ -48,7 +48,7 @@ PY
 
 python -u subsets.py cancer-v2 preflight "$subsets" --bundle "$data" --fraction "$fraction"
 
-echo "===== HGT SSL: Cancer v2 C0 Baseline ====="
+echo "===== HGT SSL: Cancer v2 C0-B (K=512) ====="
 echo "Node: $(hostname)"
 echo "Start: $(date)"
 echo "Data: $data"
@@ -59,7 +59,7 @@ echo "Batch size: $batch_size"
 python --version
 nvidia-smi
 
-set -- "$data" "$output" --config "$job_config" --variant C0 --device cuda \
+set -- "$data" "$output" --config "$job_config" --variant C0-B --device cuda \
     --train-fraction "$fraction" --subsets "$subsets"
 if [[ -n "${TRAIN_EPOCHS:-}" ]]; then
     set -- "$@" --epochs "$TRAIN_EPOCHS"

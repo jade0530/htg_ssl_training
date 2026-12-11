@@ -1,4 +1,5 @@
 import copy
+import json
 from pathlib import Path
 
 import numpy as np
@@ -9,7 +10,8 @@ import torch
 from torch_geometric.data import Batch
 import yaml
 
-from model import CG, GC, OO, EX, FI, FUNCTIONAL, MASKED, Cells, HGT, VARIANTS, reconstruction_loss
+from model import (C0_B_GENE_BUDGET, CG, GC, OO, EX, FI, FUNCTIONAL, MASKED, Cells, HGT, VARIANTS,
+                   reconstruction_loss)
 from train import run
 
 
@@ -28,7 +30,7 @@ def fixture():
     return cfg, data
 
 
-@pytest.mark.parametrize('variant', VARIANTS)
+@pytest.mark.parametrize('variant', ['C0', 'C1', 'C2', 'C3'])
 def test_fi_variants_and_disconnected_batch(fixture, variant):
     cfg, data = fixture
     cfg['graph']['fi_mode'], cfg['graph']['fi_relation_mode'] = VARIANTS[variant]
@@ -137,6 +139,88 @@ def test_train_overfit_and_resume(fixture, tmp_path):
     cfg['training']['max_epochs'] += 1
     resumed = run(tmp_path, output, cfg, 'C3', fi, 'cpu', resume=True)
     assert len(resumed) == 16 and resumed[:-1] == history
+
+
+def test_c0b_samples_visible_genes_and_batches_removed_targets(fixture):
+    cfg, _ = fixture
+    cfg['graph'].update(fi_mode='none', fi_relation_mode='shared', visible_gene_budget=C0_B_GENE_BUDGET)
+    cfg['mask']['probability'] = .15
+    original = np.zeros((3, 1300), dtype=np.int32)
+    original[0] = np.arange(1, 1301)
+    original[1, [50, 800, 1200]] = [3, 5, 7]
+    original[2, 1050] = 9
+    counts = sparse.csr_matrix(original)
+    contexts = np.zeros((3, 2), dtype=np.int64)
+    cell_ids = [5131, 5132, 5133]
+    validation = Cells(counts, contexts, range(3), {}, cfg, cell_keys=cell_ids)
+    graphs = [validation[i] for i in range(3)]
+    assert [graph['gene'].num_nodes for graph in graphs] == [512, 2, 0]
+    assert [graph['cell'].target_count.item() for graph in graphs] == [195, 1, 1]
+    for row, graph in enumerate(graphs):
+        genes, targets = graph['gene'], graph['cell']
+        detected = np.flatnonzero(original[row])
+        rng = np.random.default_rng([cfg['experiment']['seed'], cell_ids[row], 0])
+        expected_targets = np.sort(rng.choice(detected, targets.target_count.item(), replace=False))
+        assert np.array_equal(targets.target_gene_id.numpy(), expected_targets)
+        visible = np.setdiff1d(detected, expected_targets)
+        if len(visible) > C0_B_GENE_BUDGET:
+            sampler = np.random.default_rng([cfg['experiment']['seed'], cell_ids[row], 0, 1])
+            visible = np.sort(sampler.choice(visible, C0_B_GENE_BUDGET, replace=False))
+        assert genes.gene_id.tolist() == visible.tolist()
+        assert 'target' not in genes and 'is_target' not in genes
+        values = torch.from_numpy(np.log1p(10000 * original[row] / original[row].sum()).astype(np.float32))
+        assert torch.equal(genes.expression[:, 0], values[genes.gene_id])
+        assert torch.equal(targets.target_expression, values[targets.target_gene_id])
+        assert graph[CG].edge_index.shape == (2, len(visible))
+        assert torch.equal(graph[GC].edge_index, graph[CG].edge_index.flip(0))
+
+    validation.epoch += 1
+    assert torch.equal(validation[0]['gene'].gene_id, graphs[0]['gene'].gene_id)
+    assert torch.equal(validation[0]['cell'].target_gene_id, graphs[0]['cell'].target_gene_id)
+    training = Cells(counts, contexts, range(3), {}, cfg, training=True, cell_keys=cell_ids)
+    epoch_zero = training[0]['gene'].gene_id
+    training.epoch += 1
+    next_epoch = training[0]['gene'].gene_id
+    assert not torch.equal(next_epoch, epoch_zero)
+    assert torch.equal(training[0]['gene'].gene_id, next_epoch)
+    baseline_cfg = copy.deepcopy(cfg)
+    baseline_cfg['graph'].pop('visible_gene_budget')
+    baseline = Cells(counts, contexts, range(3), {}, baseline_cfg, training=True, cell_keys=cell_ids)
+    baseline.epoch = training.epoch
+    assert torch.equal(baseline[0]['cell'].context, training[0]['cell'].context)
+    assert torch.equal(baseline[0]['gene'].gene_id[baseline[0]['gene'].is_target],
+                       training[0]['cell'].target_gene_id)
+
+    model = HGT(counts.shape[1], [2, 2], cfg).eval()
+    for graph_list in (graphs, [graphs[-1]]):
+        batch = Batch.from_data_list(graph_list)
+        prediction, owner, target_ids = model(batch)
+        assert target_ids.tolist() == [idx for g in graph_list for idx in g['cell'].target_gene_id.tolist()]
+        assert owner.bincount().tolist() == [g['cell'].target_count.item() for g in graph_list]
+        assert torch.isfinite(prediction).all()
+        # Targets are consumed after encoding and cannot leak as graph features.
+        batch['cell'].target_expression += 1
+        assert torch.equal(model(batch)[0], prediction)
+
+
+def test_c0b_training_persists_the_gene_budget(fixture, tmp_path):
+    cfg, data = fixture
+    cfg['mask']['probability'] = .15
+    cfg['training'].update(max_epochs=1, batch_size=2)
+    sparse.save_npz(tmp_path / 'counts.npz', sparse.vstack([data.counts] * 2, format='csr'))
+    pd.DataFrame({'feature_id': list('ABCDEF'), 'feature_name': list('ABCDEF')}).to_csv(
+        tmp_path / 'genes.csv', index=False)
+    pd.DataFrame({'split': ['train'] * 2 + ['validation'] * 2, 'dataset_id': ['a'] * 2 + ['b'] * 2,
+                  'tissue': ['lung', 'skin'] * 2, 'disease': ['cancer'] * 4}).to_csv(
+        tmp_path / 'cells.csv', index=False)
+    (tmp_path / 'provenance.json').write_text('{}')
+    output = tmp_path / 'run'
+    history = run(tmp_path, output, cfg, 'C0-B', device_name='cpu')
+    assert history[0]['train']['masked_targets'] == history[0]['validation']['masked_targets'] == 2
+    assert np.isfinite(history[0]['validation']['mse'])
+    saved = json.loads((output / 'run.json').read_text())
+    assert saved['config']['graph']['visible_gene_budget'] == 512
+    assert saved['config']['graph']['fi_mode'] == 'none'
 
 
 def test_metadata_selection_retains_nonmalignant_and_excludes_confirmed_gondal(tmp_path):

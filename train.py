@@ -14,7 +14,7 @@ from torch_geometric.loader import DataLoader
 import yaml
 
 from hierarchical import FrozenHierarchy, build_ssl_bank, reference_groups
-from model import Cells, HGT, VARIANTS, per_cell_mean, reconstruction_loss
+from model import C0_B_GENE_BUDGET, Cells, HGT, VARIANTS, per_cell_mean, reconstruction_loss
 from prepare import reactome, write_json
 from subsets import get_manifest_rows, manifest_path
 
@@ -64,7 +64,9 @@ def epoch_metrics(model, loader, optimizer, baseline, cfg, device, bank=None):
             graph_stats += batch.stats.sum(0).numpy()
         size = batch.num_graphs
         batch = batch.to(device)
-        target = batch['gene'].target
+        target = batch['cell'].get('target_expression')
+        if target is None:
+            target = batch['gene'].target
         with torch.set_grad_enabled(training):
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16):
                 predictions, owner, ids = model(batch) if bank is None else model(batch, bank)
@@ -105,6 +107,7 @@ def frozen_checkpoint(path, cfg, hashes, bundle_train_datasets, validation_datas
     source = torch.load(path, map_location='cpu', weights_only=True)
     source_cfg = source['config']
     if (source_cfg['graph']['fi_mode'] != 'none'
+            or source_cfg['graph'].get('visible_gene_budget') is not None
             or source_cfg.get('hierarchical_encoder', {}).get('enabled', False)
             or source_cfg['model'] != cfg['model'] or source_cfg['nodes'] != cfg['nodes']):
         raise ValueError('H1 requires a C0 checkpoint with matching HGT model and node settings.')
@@ -128,13 +131,19 @@ def frozen_checkpoint(path, cfg, hashes, bundle_train_datasets, validation_datas
 def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=False, c0_checkpoint=None):
     cfg = copy.deepcopy(cfg)
     if variant:
-        cfg['graph']['fi_mode'], cfg['graph']['fi_relation_mode'] = VARIANTS[variant]
+        graph = cfg['graph']
+        graph['fi_mode'], graph['fi_relation_mode'] = VARIANTS[variant]
+        if variant == 'C0-B':
+            graph['visible_gene_budget'] = C0_B_GENE_BUDGET
+        else:
+            graph.pop('visible_gene_budget', None)
     if not cfg['mask']['enabled']:
         raise ValueError('Training requires expression masking. Cells supports unmasked graphs for encoding.')
     graph, model, training = cfg['graph'], cfg['model'], cfg['training']
     hierarchy = cfg.get('hierarchical_encoder', {})
     h1 = hierarchy.get('enabled', False)
-    if h1 and (graph['fi_mode'] != 'none' or model['layers'] != 2 or cfg['loss']['type'] != 'mse'):
+    if h1 and (graph['fi_mode'] != 'none' or graph.get('visible_gene_budget') is not None
+               or model['layers'] != 2 or cfg['loss']['type'] != 'mse'):
         raise ValueError('H1 requires C0 (no FI), two HGT layers and the existing MSE objective.')
     if c0_checkpoint is not None and (not h1 or resume):
         raise ValueError('--c0-checkpoint applies when starting a new H1 run.')

@@ -69,7 +69,7 @@ A donor can contribute several specimens to the same tissue group. To record
 verified specimen identifiers, pass `--sample-metadata` to `build` with CSV
 columns `soma_joinid,dataset_id,sample_id,evidence`.
 
-## Freeze splits and prepare the 1% pilot
+## Freeze splits and prepare the 50% pilot
 
 Run the splitter once against the parent directory containing both frozen
 assay scopes.
@@ -96,10 +96,10 @@ use all six nested training fractions. Fractions are percentages of each
 eligible training pool after holdouts, with training-only tissue and disease
 vocabularies and unknown context index 0.
 
-| Assay scope | Source cells | Known ICI cells withheld | Training pool | 1% training cells |
+| Assay scope | Source cells | Known ICI cells withheld | Training pool | 50% training cells |
 | --- | ---: | ---: | ---: | ---: |
-| Five-assay 10x pilot | 6,737,598 | 35,524 | 5,937,701 | 59,378 |
-| All human RNA assays | 8,343,543 | 343,316 | 7,231,997 | 72,320 |
+| Five-assay 10x pilot | 6,737,598 | 35,524 | 5,937,701 | 2,968,851 |
+| All human RNA assays | 8,343,543 | 343,316 | 7,231,997 | 3,615,999 |
 
 The checked-in ICI exclusion inventory contains the confirmed Gondal cohort.
 Cross-collection overlap checks cover the identities supplied in the crosswalk.
@@ -108,20 +108,26 @@ require additional source metadata. See `patient_overlap_checks.json`.
 
 On Katana, place the regenerated `pilot_10x/` manifests under
 `data/cancer_v2/shared_split/` or generate them there with the command above.
-Then verify the manifests and materialize the pilot's 1% training counts and
-shared validation counts on a compute node.
+Then verify the manifests and materialize the 50% pilot bundle containing
+2,968,851 training cells and 10,000 shared validation cells.
 
 ```bash
-python subsets.py cancer-v2 preflight data/cancer_v2/shared_split/pilot_10x
-python subsets.py fetch data/cancer_v2/shared_split/pilot_10x data/cancer_v2/train_1pct --fraction 0.01
+python subsets.py cancer-v2 preflight data/cancer_v2/shared_split/pilot_10x --fraction 0.50
+python subsets.py fetch data/cancer_v2/shared_split/pilot_10x data/cancer_v2/train_50pct --fraction 0.50
 python subsets.py cancer-v2 preflight data/cancer_v2/shared_split/pilot_10x \
-  --bundle data/cancer_v2/train_1pct --fraction 0.01
+  --bundle data/cancer_v2/train_50pct --fraction 0.50
 ```
 
-Submit the C0 baseline from the repository root once the bundle is ready.
-The PBS script defaults to these paths and fraction. It checks the manifest
-checksums, disjoint splits, known ICI exclusions and exact bundle membership
-before starting C0.
+The trainer loads the complete sparse expression matrix into host memory.
+Census metadata for the 50% pilot plus validation records about 5.8 billion
+nonzeros, or about 65 GiB for a float32 CSR matrix with 64-bit indices.
+The training job requests 112 GB of host RAM. Run expression preparation on
+a high-memory compute node because the fetcher also holds chunks and assembled
+sparse matrices in memory. [Katana job resources](https://docs.restech.unsw.edu.au/using_katana/running_jobs/)
+
+The PBS script defaults to C0-B with up to 512 visible genes after target
+removal. It checks the frozen manifests, disjoint splits, known ICI exclusions
+and exact bundle membership before invoking the trainer.
 
 ```bash
 qsub katana_train_c0.pbs
