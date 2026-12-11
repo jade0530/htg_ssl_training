@@ -118,6 +118,23 @@ python subsets.py cancer-v2 preflight data/cancer_v2/shared_split/pilot_10x \
   --bundle data/cancer_v2/train_50pct --fraction 0.50
 ```
 
+The bundle stores the source RNA array in `counts.npz` with its
+`expression_layer` recorded in `provenance.json`. The default layer is Census
+`X["normalized"]`. The loader applies `log1p(10000 * x)` before masking and
+sampling, and records raw library size and detected gene count using Census
+`raw_sum` and `nnz`. Use `--expression-layer raw` when a workflow needs raw
+expression. Reuse caches prepared for the chosen layer.
+
+Compare the two preprocessing paths on ten matching manifest cells.
+
+```bash
+python subsets.py check-normalized data/cancer_v2/shared_split/pilot_10x --fraction 0.50 --cells 10
+```
+
+Census normalizes the pilot's UMI assays by library size. For full-length
+sequencing assays, Census also accounts for gene length, so the two paths can
+produce larger differences. [Census RNA schema](https://chanzuckerberg.github.io/cellxgene-census/cellxgene_census_schema.html)
+
 The trainer loads the complete sparse expression matrix into host memory.
 Census metadata for the 50% pilot plus validation records about 5.8 billion
 nonzeros, or about 65 GiB for a float32 CSR matrix with 64-bit indices.

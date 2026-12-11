@@ -13,6 +13,8 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from expression import EXPRESSION_LAYERS, add_expression_qc
+
 KEYWORDS = ('cancer carcinoma melanoma tumor tumour lymphoma leukemia leukaemia '
             'glioma sarcoma neoplasm malignancy malignant adenocarcinoma').split()
 GONDAL_TITLE = 'integrated cancer cell-specific single-cell rna-seq datasets of immune checkpoint blockade-treated patients'
@@ -170,6 +172,8 @@ def fetch(census, cli, selection, output):
     import cellxgene_census
     from scipy import sparse
 
+    layer = cli.expression_layer
+    obs_columns = ['soma_joinid', 'raw_sum', 'nnz'] if layer == 'normalized' else ['soma_joinid']
     rows = pd.read_csv(selection / 'selected_cells.csv', keep_default_na=False)
     limit = cli.max_cells
     if limit is not None and not 2 <= limit <= len(rows):
@@ -189,8 +193,8 @@ def fetch(census, cli, selection, output):
     for offset in range(0, len(rows), cli.chunk_size):
         chunk = rows.iloc[offset:offset + cli.chunk_size].set_index('soma_joinid')
         adata = cellxgene_census.get_anndata(
-            census, organism='homo_sapiens', X_name='raw',
-            obs_coords=chunk.index.to_numpy(), obs_column_names=['soma_joinid'],
+            census, organism='homo_sapiens', X_name=layer,
+            obs_coords=chunk.index.to_numpy(), obs_column_names=obs_columns,
             var_column_names=['feature_id', 'feature_name'],
         )
         genes = adata.var[['feature_id', 'feature_name']].reset_index(drop=True)
@@ -198,16 +202,18 @@ def fetch(census, cli, selection, output):
             raise ValueError('Census returned inconsistent gene coordinates between chunks.')
         vocab = genes
         matrices.append(sparse.csr_matrix(adata.X))
-        metadata.append(chunk.loc[adata.obs.soma_joinid].reset_index())
+        chunk = chunk.loc[adata.obs.soma_joinid].reset_index()
+        for column in obs_columns[1:]:
+            chunk[column] = adata.obs[column].to_numpy()
+        metadata.append(chunk)
     counts = sparse.vstack(matrices, format='csr')
     counts.sum_duplicates()
     counts.eliminate_zeros()
     counts.sort_indices()
     if not np.all(np.isfinite(counts.data)) or np.any(counts.data < 0):
-        raise ValueError('Invalid raw counts.')
+        raise ValueError('Invalid Census expression.')
     meta = pd.concat(metadata, ignore_index=True)
-    meta['raw_library_size'] = np.asarray(counts.sum(axis=1)).ravel()
-    meta['detected_gene_count'] = counts.getnnz(axis=1)
+    add_expression_qc(meta, counts, layer)
     keep = meta.detected_gene_count > 0
     if set(meta.loc[keep, 'split']) != {'train', 'validation'}:
         raise ValueError('Both splits need at least one nonempty expression profile.')
@@ -218,7 +224,7 @@ def fetch(census, cli, selection, output):
     meta.loc[keep].to_csv(output / 'cells.csv', index=False)
     report = json.loads((selection / 'selection_report.json').read_text())
     write_json(output / 'provenance.json', {
-        'census_release': report['census_release'], 'split_by': report['split_by'],
+        'census_release': report['census_release'], 'split_by': report['split_by'], 'expression_layer': layer,
         'pilot_seed': report['pilot_seed'], 'source_datasets': sorted(meta.loc[keep, 'dataset_id'].unique()),
         'zero_count_rows_removed': int((~keep).sum()),
         'selection_report_sha256': hashlib.sha256((selection / 'selection_report.json').read_bytes()).hexdigest(),
@@ -270,6 +276,7 @@ def main():
     fetch_parser.add_argument('output', type=Path)
     fetch_parser.add_argument('--max-cells', type=int)
     fetch_parser.add_argument('--chunk-size', type=int, default=512)
+    fetch_parser.add_argument('--expression-layer', choices=EXPRESSION_LAYERS, default='normalized')
     fi_parser = subparsers.add_parser('reactome')
     fi_parser.add_argument('output', type=Path)
     cli = parser.parse_args()

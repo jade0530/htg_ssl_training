@@ -20,6 +20,7 @@ from torch_geometric.loader import DataLoader
 import yaml
 
 from clustering_figures import comparison, plot_embedding
+from expression import CPM_SCALE, bundle_expression_layer
 from hierarchical import FrozenHierarchy, reference_groups
 from model import Cells, HGT, VARIANTS
 from prepare import reactome, write_json
@@ -45,7 +46,7 @@ def read_bundle(path):
     if counts.shape != (len(cells), len(genes)) or genes.feature_id.duplicated().any():
         raise ValueError('Sparse count coordinates must match the cell and unique gene tables.')
     if not np.isfinite(counts.data).all() or (counts.data < 0).any():
-        raise ValueError('Expected finite, nonnegative raw counts.')
+        raise ValueError('Expected finite, nonnegative expression.')
     return counts, cells, genes
 
 
@@ -121,7 +122,7 @@ def common_rows(counts, cells, methods, eval_genes, cfg):
 
 
 @torch.no_grad()
-def extract(counts, cells, rows, method, batch_size, device, return_original=False):
+def extract(counts, cells, rows, method, batch_size, device, return_original=False, expression_layer='raw'):
     config, model = method['config'], method['model']
     model.eval()
     mapping = method['mapping']
@@ -136,7 +137,8 @@ def extract(counts, cells, rows, method, batch_size, device, return_original=Fal
         if column in cells:
             context[:, i] = cells[column].map(method['vocabulary'][column]).fillna(0).to_numpy()
     cell_keys = cells.soma_joinid.to_numpy(dtype=np.int64) if config.get('data', {}).get('train_fraction') is not None else None
-    dataset = Cells(aligned, context, rows, method['adjacency'], config, cell_keys=cell_keys)
+    dataset = Cells(aligned, context, rows, method['adjacency'], config, cell_keys=cell_keys,
+                    expression_layer=expression_layer)
     hgt = model.hgt if isinstance(model, FrozenHierarchy) else model
     embeddings = np.empty((len(rows), config['model']['hidden_dim']), dtype=np.float32)
     cursor = 0
@@ -165,15 +167,18 @@ def extract(counts, cells, rows, method, batch_size, device, return_original=Fal
     return embeddings
 
 
-def expression_pca(counts, genes, methods, cfg):
+def expression_pca(counts, genes, methods, cfg, expression_layer='raw'):
     common = np.ones(counts.shape[1], dtype=bool)
     for method in methods.values():
         common &= method['mapping'] >= 0
     if not common.any():
         raise ValueError('PCA needs a nonempty shared gene vocabulary.')
     matrix = counts[:, common].astype(np.float32)
-    library_size = np.asarray(counts.sum(1)).ravel()
-    matrix = matrix.multiply((10000 / library_size)[:, None]).tocsr()
+    if expression_layer == 'normalized':
+        matrix.data *= CPM_SCALE
+    else:
+        library_size = np.asarray(counts.sum(1)).ravel()
+        matrix = matrix.multiply((CPM_SCALE / library_size)[:, None]).tocsr()
     np.log1p(matrix.data, out=matrix.data)
     # Rank by variance of log-normalized expression, including observed zeros.
     variance = np.asarray(matrix.power(2).mean(0) - np.square(matrix.mean(0))).ravel()
@@ -225,6 +230,8 @@ def evaluate(cfg, output):
     if (cfg['n_neighbors'] < 2 or cfg['resolution'] <= 0 or cfg['min_study_cells'] < 3
             or cfg['min_study_cell_types'] < 2):
         raise ValueError('Require at least two neighbours, three study cells, two study cell types and positive resolution.')
+    bundle_info = json.loads((path / 'provenance.json').read_text())
+    expression_layer = bundle_expression_layer(bundle_info)
     counts, cells, genes = read_bundle(path)
     if 'dataset_id' not in cells or cells.dataset_id.eq('').any():
         raise ValueError('Evaluation requires dataset IDs for every cell.')
@@ -264,15 +271,17 @@ def evaluate(cfg, output):
     for variant in [*methods, *(['PCA'] if cfg['pca']['enabled'] else [])]:
         method = methods.get(variant)
         if method is None:
-            embedding, pca_genes = expression_pca(counts[rows], pd.Index(genes.feature_id), methods, cfg)
+            embedding, pca_genes = expression_pca(counts[rows], pd.Index(genes.feature_id), methods, cfg,
+                                                  expression_layer)
         else:
             method['model'].to(device)
             if variant == 'H1':
                 embedding, original = extract(counts, cells, rows, method, cfg['batch_size'], device,
-                                              return_original=True)
+                                              return_original=True, expression_layer=expression_layer)
                 result.obsm['X_H1_hgt'] = original
             else:
-                embedding = extract(counts, cells, rows, method, cfg['batch_size'], device)
+                embedding = extract(counts, cells, rows, method, cfg['batch_size'], device,
+                                    expression_layer=expression_layer)
             method['model'].to('cpu')
         result.obsm[f'X_{variant}'] = embedding
         clustered, k = cluster(embedding, cfg, umap=True)
@@ -326,7 +335,7 @@ def evaluate(cfg, output):
     write_json(output / 'run.json', {
         'elapsed_seconds': time.perf_counter() - start,
         'peak_process_rss_bytes': peak_rss if sys.platform == 'darwin' else 1024 * peak_rss,
-        'input_provenance': json.loads((path / 'provenance.json').read_text()),
+        'input_provenance': bundle_info,
         'device': str(device), 'scanpy_version': version('scanpy'),
         'cell_type_ontology_ids_available': bool(metadata.cell_type_ontology_term_id.ne('').any()),
         'training_dataset_counts': {variant: len(method['training_datasets']) for variant, method in methods.items()},

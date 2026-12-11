@@ -14,6 +14,7 @@ from torch_geometric.loader import DataLoader
 import yaml
 
 from hierarchical import FrozenHierarchy, build_ssl_bank, reference_groups
+from expression import bundle_expression_layer, log_expression
 from model import C0_B_GENE_BUDGET, Cells, HGT, VARIANTS, per_cell_mean, reconstruction_loss
 from prepare import reactome, write_json
 from subsets import get_manifest_rows, manifest_path
@@ -33,14 +34,14 @@ def context_encoding(cells, train_rows, fixed_vocabulary=None):
     return np.column_stack(codes), vocabularies
 
 
-def gene_mean(counts, train_rows):
+def gene_mean(counts, train_rows, expression_layer='raw'):
     sums = np.zeros(counts.shape[1], dtype=np.float64)
     seen = np.zeros(counts.shape[1], dtype=np.int64)
     for row in train_rows:
         start, end = counts.indptr[row:row + 2]
         ids = counts.indices[start:end]
-        raw = counts.data[start:end].astype(np.float64)
-        values = np.log1p(10000 * raw / raw.sum())
+        expression = counts.data[start:end]
+        values = log_expression(expression, expression_layer, dtype=np.float64)
         sums[ids] += values
         seen[ids] += 1
     return torch.tensor(np.divide(sums, seen, out=np.full_like(sums, sums.sum() / seen.sum()),
@@ -160,6 +161,10 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
         torch.set_num_threads(training.get('cpu_threads', 2))
     seed = cfg['experiment']['seed']
     files = [data / name for name in ('counts.npz', 'genes.csv', 'cells.csv', 'provenance.json')]
+    bundle_info = json.loads(files[3].read_text())
+    expression_layer = bundle_expression_layer(bundle_info)
+    if h1 and expression_layer != 'raw':
+        raise ValueError('The H1 workflow requires a bundle prepared with --expression-layer raw.')
     counts = sparse.load_npz(files[0]).tocsr()
     counts.sum_duplicates()
     counts.eliminate_zeros()
@@ -168,7 +173,7 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
     if counts.shape != (len(cells), len(genes)) or genes.feature_id.duplicated().any():
         raise ValueError('Count coordinates do not match unique gene and cell metadata.')
     if not np.isfinite(counts.data).all() or np.any(counts.data < 0) or np.any(counts.getnnz(1) == 0):
-        raise ValueError('Expected finite nonnegative raw counts and nonempty cells.')
+        raise ValueError('Expected finite nonnegative expression and nonempty cells.')
     train_rows, val_rows = (np.flatnonzero(cells.split == split) for split in ('train', 'validation'))
     if min(len(train_rows), len(val_rows)) == 0 or len(train_rows) + len(val_rows) != len(cells):
         raise ValueError('Every cell must belong to one nonempty train or validation split.')
@@ -180,7 +185,7 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
         manifest_files = [manifest_path(directory, fraction), directory / 'validation.csv',
                           directory / 'manifest_info.json']
         info = json.loads(manifest_files[-1].read_text())
-        if info['census_release'] != json.loads(files[3].read_text()).get('census_release'):
+        if info['census_release'] != bundle_info.get('census_release'):
             raise ValueError('Manifest and prepared counts must use the same Census release.')
         train_rows, val_rows = get_manifest_rows(cells, directory, fraction)
         fixed_vocabulary = info['context_vocabularies']
@@ -216,10 +221,10 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
                 _, fixed_vocabulary = context_encoding(cells, bundle_train)
 
     contexts, vocabulary = context_encoding(cells, train_rows, fixed_vocabulary)
-    train_set = Cells(counts, contexts, train_rows, adjacency, cfg, training=True,
-                      cell_keys=cell_keys, normalize_visible=h1)
-    val_set = Cells(counts, contexts, val_rows, adjacency, cfg, cell_keys=cell_keys, normalize_visible=h1)
-    baseline = gene_mean(counts, train_rows).to(device)
+    expression_options = {'cell_keys': cell_keys, 'normalize_visible': h1, 'expression_layer': expression_layer}
+    train_set = Cells(counts, contexts, train_rows, adjacency, cfg, training=True, **expression_options)
+    val_set = Cells(counts, contexts, val_rows, adjacency, cfg, **expression_options)
+    baseline = gene_mean(counts, train_rows, expression_layer).to(device)
     torch.manual_seed(seed)
     network = HGT(len(genes), [len(values) + 2 for values in vocabulary.values()], cfg)
     if source is not None:
@@ -232,7 +237,7 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
                                   weight_decay=training['weight_decay'])
     parameters = sum(p.numel() for p in trainable)
     provenance = {'inputs_sha256': hashes, 'reactome': fi_info, 'device': str(device),
-                  'source': json.loads(files[3].read_text()), 'parameters': parameters,
+                  'source': bundle_info, 'parameters': parameters,
                   'torch': str(torch.__version__)}
     signature = copy.deepcopy(cfg)
     signature['training'].pop('max_epochs')

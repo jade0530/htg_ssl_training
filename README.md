@@ -33,12 +33,12 @@ instructions](cancer_v2/README.md) for the exact paths and commands.
 ```bash
 python prepare.py select data/selection
 python prepare.py reactome data/reactome
-python prepare.py fetch data/selection data/smoke --max-cells 16 --chunk-size 8
+python prepare.py fetch data/selection data/smoke --max-cells 16 --chunk-size 8 --expression-layer raw
 python train.py data/smoke runs/smoke --variant C3 --epochs 1 \
   --fi data/reactome/FIsInGene_04142025_with_annotations.txt
 ```
 
-Review `data/selection/selection_report.json` and `candidate_datasets.csv` before running `fetch`. Selection reads metadata and records the resolved Census release. Fetch reads only the selected raw RNA coordinates, in sparse chunks. Omit `--max-cells` to fetch the configured pilot. The default is up to 50,000 cells. Use a fresh output directory for each preparation command.
+Review `data/selection/selection_report.json` and `candidate_datasets.csv` before running `fetch`. Selection reads metadata and records the resolved Census release. Fetch reads the selected RNA coordinates in sparse chunks. Omit `--max-cells` to fetch the configured pilot. The default is up to 50,000 cells. Use a fresh output directory for each preparation command.
 
 Cancer keywords discover dataset IDs from human disease metadata before primary and exact assay filters. All eligible cell populations in each candidate dataset can enter the pilot. Primary observations and the five specified assays are enabled by default. Supply extra manually verified direct Gondal matches with `data.confirmed_gondal_exclusions` as a mapping from Census dataset ID to source evidence. The report lists exact publication-title or DOI matches, ambiguous author-name hits, and metadata fields consulted. A direct publication exclusion alone cannot rule out shared source studies, samples, or donors with a downstream benchmark.
 
@@ -58,7 +58,14 @@ the same budget. See the [Cancer v2 Katana workflow](cancer_v2/README.md#freeze-
 
 The training objective is per-cell expression reconstruction, with MSE or Huber selected by YAML. The gene-mean reference uses training detections only, with a pooled detected-expression mean for unseen genes. GPU training uses CUDA BF16 autocast where supported and otherwise uses FP32. CPU training uses FP32.
 
-The normalization denominator is calculated from the full raw library before masking. The encoder receives neither raw library size nor reconstruction targets. A change to raw counts can still indirectly alter visible normalized values through their shared denominator. Inverting the log transform reveals that the visible and masked normalized abundances sum to 10,000. With one masked gene, this determines its target from the visible features alone. With several masked genes, it constrains their sum. The masking test holds visible normalized features fixed and changes only the separate target to check for direct target access.
+New bundles use the Census `X["normalized"]` layer by default. The graph
+builder applies `log1p(10000 * x)` before target removal, visible-gene sampling
+and expression masking. The saved bundle records its RNA layer in
+`provenance.json`. Existing raw bundles continue to use the original
+full-library calculation. Full-cell normalization still couples the visible and
+held-out expression values through their shared denominator. The masking
+test holds visible features fixed and changes only the stored target to check
+for direct target access.
 
 `run.json` records configuration, parameter count, hashes, context vocabularies and provenance. `metrics.json` records MSE, MAE, the gene-mean reference, graph statistics, cell throughput and CUDA peak allocation when available. Use `--resume --epochs <total>` with the original run directory, inputs and configuration to continue from its most recent checkpoint. Training requires masking, while the graph constructor also supports unmasked inference graphs.
 
@@ -97,7 +104,7 @@ A checkpoint uses its own FI and graph settings. Its original training bundle is
 
 All methods use a common cell manifest. If a detected gene is absent from any checkpoint vocabulary, that cell is excluded from all methods and the reason is logged. An unfamiliar tissue or disease uses the model's reserved unknown context. A fixed random subsample is drawn from the eligible intersection. Cell-type labels are read only for annotation coverage, scores, study reporting and figures. The updated Census preparer retains `cell_type_ontology_term_id` where available. Older bundles may provide only the label string. Scores use the trimmed label string without cross-study ontology harmonization.
 
-The HGT encoder runs on full observed expression with masking and metadata dropout disabled. For PCA, library-size normalization uses the full raw library. The highest-variance genes on the sparse log-normalized scale are selected from the shared vocabulary, including zero entries in the variance calculation. Centered ARPACK PCA uses up to 50 components and records selected gene IDs and effective dimensionality. HGT vectors go directly to the neighbour graph.
+The HGT encoder runs with masking and metadata dropout disabled and applies any gene budget recorded in the checkpoint. HGT and PCA use the evaluation bundle's recorded expression layer. The highest-variance genes on the sparse log-normalized scale are selected from the shared vocabulary, including zero entries in the variance calculation. Centered ARPACK PCA uses up to 50 components and records selected gene IDs and effective dimensionality. HGT vectors go directly to the neighbour graph.
 
 Both methods use the same seeded Scanpy neighbourhood and Leiden settings. By default, Scanpy chooses the neighbour backend from the problem size. Use `pynndescent` to request approximate nearest neighbours or `sklearn` to request exact neighbours. The effective neighbour count is capped for small samples and is logged. Leiden uses the igraph backend on the undirected neighbourhood graph. UMAP is calculated from that graph for display. [Scanpy neighbours](https://scanpy.readthedocs.io/en/stable/api/generated/scanpy.pp.neighbors.html) · [Scanpy Leiden](https://scanpy.readthedocs.io/en/stable/api/generated/scanpy.tl.leiden.html)
 
@@ -117,7 +124,7 @@ step. Generate the six ordered manifests using metadata from the pinned release.
 
 ```bash
 python subsets.py generate data/selection data/subsets --seed 42
-python subsets.py fetch data/subsets data/train_1pct --fraction 0.01
+python subsets.py fetch data/subsets data/train_1pct --fraction 0.01 --expression-layer raw
 python train.py data/train_1pct runs/c0_1pct_smoke --variant C0 --train-fraction 0.01 \
     --subsets data/subsets --epochs 1
 ```
@@ -143,13 +150,16 @@ Use the same training seed for comparable validation masks.
 
 To reuse an earlier sparse bundle, pass `--cache data/pilot` to `subsets.py fetch`.
 Repeat `--cache` for additional bundles, including a prior fraction. The fetcher
-queries Census raw expression only for requested IDs missing from all supplied
-caches. Every prepared fraction includes the shared validation rows. The
+queries the selected Census RNA layer for cells missing from compatible caches.
+A cache can only supply cells for the layer it records. Every prepared fraction includes the shared validation rows. The
 manifest-generation step reads metadata only. Fetch and training still use
 the existing in-memory sparse bundle format. Provision RAM and storage for the
 chosen fraction, especially at the larger scales.
 
 ## OncoGraphFM H1 cell–cell encoder
+
+Prepare H1 expression with `--expression-layer raw` to use its visible-count
+normalization and preserve compatibility with its raw-count C0 checkpoint.
 
 H1 initializes from a pretrained C0 checkpoint and freezes the per-cell HGT
 encoder and gene embeddings. It trains the original expression decoder and a

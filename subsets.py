@@ -8,6 +8,8 @@ import pandas as pd
 from scipy import sparse
 import yaml
 
+from expression import (EXPRESSION_LAYERS, add_expression_qc, bundle_expression_layer,
+                        compare_expression_layers)
 from prepare import OBS, batches, groups, write_json
 
 FRACTIONS = (0.01, 0.10, 0.25, 0.50, 0.75, 1.0)
@@ -135,9 +137,10 @@ def get_manifest_rows(cells, directory, fraction):
     return rows[~val], rows[val]
 
 
-def fetch(census, directory, fraction, caches, chunk_size, output):
+def fetch(census, directory, fraction, caches, chunk_size, output, expression_layer='normalized'):
     from cellxgene_census import get_anndata
 
+    expression_layer = bundle_expression_layer({'expression_layer': expression_layer})
     requested = read_manifests(directory, fraction)
     info = json.loads((directory / 'manifest_info.json').read_text())
     if requested.soma_joinid.duplicated().any() or chunk_size < 1:
@@ -149,6 +152,8 @@ def fetch(census, directory, fraction, caches, chunk_size, output):
         provenance = json.loads((cache / 'provenance.json').read_text())
         if provenance['census_release'] != info['census_release']:
             raise ValueError(f'Cache release does not match manifest: {cache}')
+        if bundle_expression_layer(provenance) != expression_layer:
+            continue
         cache_cells = pd.read_csv(cache / 'cells.csv', keep_default_na=False)
         matching = cache_cells.soma_joinid.isin(remaining.index)
         if not matching.any():
@@ -172,7 +177,7 @@ def fetch(census, directory, fraction, caches, chunk_size, output):
         columns = [column for column in OBS if column in table.schema.names]
         for offset in range(0, len(remaining), chunk_size):
             ids = remaining.index[offset:offset + chunk_size].to_numpy()
-            sample = get_anndata(census, organism='homo_sapiens', X_name='raw', obs_coords=ids,
+            sample = get_anndata(census, organism='homo_sapiens', X_name=expression_layer, obs_coords=ids,
                                  obs_column_names=columns, var_column_names=['feature_id', 'feature_name'])
             vocab = sample.var[['feature_id', 'feature_name']].reset_index(drop=True)
             if genes is not None and not np.array_equal(genes, vocab):
@@ -189,18 +194,17 @@ def fetch(census, directory, fraction, caches, chunk_size, output):
     counts.eliminate_zeros()
     counts.sort_indices()
     if not np.isfinite(counts.data).all() or (counts.data < 0).any() or (counts.getnnz(axis=1) == 0).any():
-        raise ValueError('Invalid or empty raw expression in manifest. Inspect source cell IDs.')
+        raise ValueError('Invalid or empty Census expression in manifest. Inspect source cell IDs.')
     cells = cells.iloc[order].reset_index(drop=True)
     if not np.array_equal(cells.dataset_id, requested.dataset_id):
         raise ValueError('Fetched dataset IDs do not match the manifests.')
     cells['split'] = requested.split
-    cells['raw_library_size'] = np.asarray(counts.sum(1)).ravel()
-    cells['detected_gene_count'] = counts.getnnz(axis=1)
+    add_expression_qc(cells, counts, expression_layer)
     output.mkdir(parents=True, exist_ok=False)
     sparse.save_npz(output / 'counts.npz', counts)
     cells.to_csv(output / 'cells.csv', index=False)
     genes.to_csv(output / 'genes.csv', index=False)
-    write_json(output / 'provenance.json', {**info, 'train_fraction': fraction,
+    write_json(output / 'provenance.json', {**info, 'train_fraction': fraction, 'expression_layer': expression_layer,
                'cached_cells': cached_count, 'downloaded_cells': len(remaining)})
 
 
@@ -218,6 +222,11 @@ def main():
     materialize.add_argument('--fraction', type=float, choices=FRACTIONS, default=0.01)
     materialize.add_argument('--cache', type=Path, action='append', default=[])
     materialize.add_argument('--chunk-size', type=int, default=2048)
+    materialize.add_argument('--expression-layer', choices=EXPRESSION_LAYERS, default='normalized')
+    compare = commands.add_parser('check-normalized', help='Compare the two expression layers on a few manifest cells.')
+    compare.add_argument('manifests', type=Path)
+    compare.add_argument('--fraction', type=float, choices=FRACTIONS, default=0.50)
+    compare.add_argument('--cells', type=int, default=10)
     args = parser.parse_args()
 
     import cellxgene_census
@@ -230,7 +239,22 @@ def main():
     else:
         info = json.loads((args.manifests / 'manifest_info.json').read_text())
         with cellxgene_census.open_soma(census_version=info['census_release']) as census:
-            fetch(census, args.manifests, args.fraction, args.cache, args.chunk_size, args.output)
+            if args.command == 'fetch':
+                fetch(census, args.manifests, args.fraction, args.cache, args.chunk_size, args.output,
+                      args.expression_layer)
+            else:
+                if args.cells < 1:
+                    parser.error('--cells must be positive.')
+                rows = read_manifests(args.manifests, args.fraction)
+                ids = rows.soma_joinid.sample(n=min(args.cells, len(rows)), random_state=42).to_numpy()
+                sample = cellxgene_census.get_anndata(
+                    census, organism='homo_sapiens', obs_coords=ids, X_name='normalized', X_layers=['raw'],
+                    obs_column_names=['soma_joinid', 'assay'], var_column_names=['feature_id'])
+                if not np.array_equal(np.sort(sample.obs.soma_joinid), np.sort(ids)):
+                    raise ValueError('The expression query returned different cells from the comparison manifest.')
+                report = compare_expression_layers(sample.layers['raw'], sample.X)
+                print(json.dumps({**report, 'census_release': info['census_release'],
+                                  'assays': sorted(sample.obs.assay.unique())}, indent=2))
 
 
 if __name__ == '__main__':

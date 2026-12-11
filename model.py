@@ -9,6 +9,8 @@ from torch.utils.data import Dataset
 from torch_geometric.data import HeteroData
 from torch_geometric.nn import HGTConv
 
+from expression import log_expression
+
 CG = ('cell', 'expresses', 'gene')
 GC = ('gene', 'rev_expresses', 'cell')
 FI = ('gene', 'functional_interaction', 'gene')
@@ -34,12 +36,14 @@ def relations(config):
 
 
 class Cells(Dataset):
-    def __init__(self, counts, contexts, rows, adjacency, config, training=False, cell_keys=None, normalize_visible=False):
+    def __init__(self, counts, contexts, rows, adjacency, config, training=False, cell_keys=None,
+                 normalize_visible=False, expression_layer='raw'):
         self.counts = counts
         self.contexts = contexts
         self.rows = rows
         self.cell_keys = cell_keys
         self.normalize_visible = normalize_visible
+        self.expression_layer = expression_layer
         self.visible_gene_budget = config['graph'].get('visible_gene_budget')
         if self.visible_gene_budget is not None and (
                 type(self.visible_gene_budget) is not int or self.visible_gene_budget < 1
@@ -60,8 +64,8 @@ class Cells(Dataset):
         cell_key = row if self.cell_keys is None else int(self.cell_keys[row])
         start, end = self.counts.indptr[row:row + 2]
         ids = self.counts.indices[start:end].tolist()
-        counts = self.counts.data[start:end].astype(np.float64)
-        values = np.log1p(10000 * counts / counts.sum()).astype(np.float32)
+        counts = self.counts.data[start:end]
+        values = log_expression(counts, self.expression_layer)
         detected_count = len(ids)
         seed = [self.seed, cell_key, self.epoch + 1 if self.training else 0]
         rng = np.random.default_rng(seed)
@@ -135,7 +139,7 @@ class Cells(Dataset):
         if self.normalize_visible:
             visible = np.ones(len(counts), dtype=bool)
             visible[targets] = False
-            visible_counts = counts[visible]
+            visible_counts = counts[visible].astype(np.float64)
             if visible_counts.size:
                 graph['gene'].expression[np.flatnonzero(visible), 0] = torch.from_numpy(
                     np.log1p(10000 * visible_counts / visible_counts.sum()).astype(np.float32)
