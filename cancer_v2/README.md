@@ -106,16 +106,17 @@ Cross-collection overlap checks cover the identities supplied in the crosswalk.
 The complete downstream ICI roster and cross-collection specimen links
 require additional source metadata. See `patient_overlap_checks.json`.
 
-On Katana, place the regenerated `pilot_10x/` manifests under
-`data/cancer_v2/shared_split/` or generate them there with the command above.
-Then verify the manifests and materialize the 50% pilot bundle containing
-2,968,851 training cells and 10,000 shared validation cells.
+For Katana training, stage the reviewed Wu donor exclusion manifests under
+`data/cancer_v2/shared_split_wu_holdout/pilot_10x/`. This revision retains the
+original 10,000 validation cells and uses 2,956,715 training cells after
+withholding all five linked Wu 2020 donors. Prepare an expression bundle
+against these revised manifests.
 
 ```bash
-python subsets.py cancer-v2 preflight data/cancer_v2/shared_split/pilot_10x --fraction 0.50
-python subsets.py fetch data/cancer_v2/shared_split/pilot_10x data/cancer_v2/train_50pct --fraction 0.50
-python subsets.py cancer-v2 preflight data/cancer_v2/shared_split/pilot_10x \
-  --bundle data/cancer_v2/train_50pct --fraction 0.50
+python subsets.py cancer-v2 preflight data/cancer_v2/shared_split_wu_holdout/pilot_10x --fraction 0.50
+python subsets.py fetch data/cancer_v2/shared_split_wu_holdout/pilot_10x data/cancer_v2/train_50pct_wu_holdout --fraction 0.50
+python subsets.py cancer-v2 preflight data/cancer_v2/shared_split_wu_holdout/pilot_10x \
+  --bundle data/cancer_v2/train_50pct_wu_holdout --fraction 0.50
 ```
 
 The bundle stores the source RNA array in `counts.npz` with its
@@ -128,7 +129,7 @@ expression. Reuse caches prepared for the chosen layer.
 Compare the two preprocessing paths on ten matching manifest cells.
 
 ```bash
-python subsets.py check-normalized data/cancer_v2/shared_split/pilot_10x --fraction 0.50 --cells 10
+python subsets.py check-normalized data/cancer_v2/shared_split_wu_holdout/pilot_10x --fraction 0.50 --cells 10
 ```
 
 Census normalizes the pilot's UMI assays by library size. For full-length
@@ -151,7 +152,7 @@ qsub katana_train_c0.pbs
 ```
 
 Once per-cell predictions exist, use `python subsets.py cancer-v2 metrics
-scores.csv data/cancer_v2/shared_split/pilot_10x/split_manifest.parquet metrics.csv
+scores.csv data/cancer_v2/shared_split_wu_holdout/pilot_10x/split_manifest.parquet metrics.csv
 --metrics mse` for both cell-weighted and study-macro metrics.
 
 ## Source-reviewed cohort

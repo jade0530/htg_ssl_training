@@ -11,8 +11,8 @@ module load python/3.11.3
 source "$HOME/mne_ssl_env/bin/activate"
 set -u
 
-data="${TRAIN_DATA:-data/cancer_v2/train_50pct}"
-subsets="${TRAIN_SUBSETS:-data/cancer_v2/shared_split/pilot_10x}"
+data="${TRAIN_DATA:-data/cancer_v2/train_50pct_wu_holdout}"
+subsets="${TRAIN_SUBSETS:-data/cancer_v2/shared_split_wu_holdout/pilot_10x}"
 fraction="${TRAIN_FRACTION:-0.50}"
 config="${TRAIN_CONFIG:-config.yaml}"
 output="${TRAIN_OUTPUT:-runs/c0b_${PBS_JOBID:?Missing PBS job ID}}"
