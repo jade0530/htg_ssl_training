@@ -1,8 +1,11 @@
 """Train the fixed-neighbourhood HGT baseline on a prepared sparse pilot."""
 import argparse
+from contextlib import nullcontext
 import copy
 import hashlib
+from itertools import islice
 import json
+import os
 from pathlib import Path
 import time
 
@@ -10,6 +13,9 @@ import numpy as np
 import pandas as pd
 from scipy import sparse
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
+from torch.utils.data.distributed import DistributedSampler
 from torch_geometric.loader import DataLoader
 import yaml
 
@@ -52,6 +58,19 @@ def epoch_metrics(model, loader, optimizer, baseline, cfg, device, bank=None):
     training = optimizer is not None
     model.train(training)
     training_cfg = cfg['training']
+    distributed = dist.is_initialized() and dist.get_world_size() > 1
+    world_size = dist.get_world_size() if distributed else 1
+    rank = dist.get_rank() if distributed else 0
+    accum_steps = training_cfg.get('grad_accum_steps', 1)
+    total_cells = len(loader.dataset)
+    effective_batch = loader.batch_size * accum_steps * world_size
+    max_steps = training_cfg.get('max_train_steps') if training else None
+    if max_steps is not None:
+        total_cells = min(total_cells, max_steps * effective_batch)
+    # DistributedSampler pads at the end of the permutation before splitting
+    # it across ranks. Forward the padding for DDP, with zero weight in loss and metrics.
+    local_cells = len(range(rank, total_cells, world_size)) if training else len(loader.sampler)
+    num_batches = min(len(loader), max_steps * accum_steps) if max_steps is not None else len(loader)
     bf16 = (device.type == 'cuda' and training_cfg['mixed_precision'] == 'bf16'
             and torch.cuda.is_bf16_supported())
     if device.type == 'cuda':
@@ -59,46 +78,82 @@ def epoch_metrics(model, loader, optimizer, baseline, cfg, device, bank=None):
     started = time.perf_counter()
     sums = np.zeros(5)
     graph_stats = np.zeros(len(STATS))
-    cells, targets = 0, 0
-    for batch in loader:
+    cells, targets, optimizer_steps = 0, 0, 0
+    if training:
+        optimizer.zero_grad(set_to_none=True)
+    for step, batch in enumerate(islice(loader, num_batches)):
+        size = min(batch.num_graphs, max(0, local_cells - step * loader.batch_size))
         if cfg['evaluation']['log_graph_statistics']:
-            graph_stats += batch.stats.sum(0).numpy()
-        size = batch.num_graphs
+            graph_stats += batch.stats[:size].sum(0).numpy()
+        update = training and ((step + 1) % accum_steps == 0 or step + 1 == num_batches)
         batch = batch.to(device)
         target = batch['cell'].get('target_expression')
         if target is None:
             target = batch['gene'].target
-        with torch.set_grad_enabled(training):
+        sync = model.no_sync() if training and distributed and not update else nullcontext()
+        with sync, torch.set_grad_enabled(training):
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16):
                 predictions, owner, ids = model(batch) if bank is None else model(batch, bank)
-            loss = reconstruction_loss(predictions, target, owner, size, cfg['loss'])
+            if size != batch.num_graphs:
+                valid = owner < size
+                predictions, target, owner, ids = predictions[valid], target[valid], owner[valid], ids[valid]
+            # A rank with only padding still participates in the backward pass.
+            denominator = max(1, size)
+            loss = reconstruction_loss(predictions, target, owner, denominator, cfg['loss'])
             if not torch.isfinite(loss):
                 raise FloatingPointError('Non-finite reconstruction loss.')
             if training:
-                optimizer.zero_grad(set_to_none=True)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), training_cfg['gradient_clip'],
-                                               error_if_nonfinite=True)
-                optimizer.step()
+                group_start = (step // accum_steps) * effective_batch
+                group_cells = min(effective_batch, total_cells - group_start)
+                # DDP averages gradients across ranks. Weight by actual cells
+                # also when the final accumulation window is incomplete.
+                (loss * (size * world_size / group_cells)).backward()
+        if update:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), training_cfg['gradient_clip'],
+                                           error_if_nonfinite=True)
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            optimizer_steps += 1
         error = predictions.detach().float() - target
         reference = baseline[ids] - target
         scores = torch.stack((loss.detach(),
-                              per_cell_mean(error.square(), owner, size),
-                              per_cell_mean(error.abs(), owner, size),
-                              per_cell_mean(reference.square(), owner, size),
-                              per_cell_mean(reference.abs(), owner, size)))
+                              per_cell_mean(error.square(), owner, denominator),
+                              per_cell_mean(error.abs(), owner, denominator),
+                              per_cell_mean(reference.square(), owner, denominator),
+                              per_cell_mean(reference.abs(), owner, denominator)))
         sums += scores.cpu().numpy() * size
         cells += size
         targets += target.numel()
+    elapsed = torch.tensor(time.perf_counter() - started, dtype=torch.float64, device=device)
+    if distributed:
+        totals = torch.tensor([cells, targets, *sums, *graph_stats], dtype=torch.float64, device=device)
+        dist.all_reduce(totals)
+        cells, targets, *statistics = totals.cpu().tolist()
+        cells, targets = int(cells), int(targets)
+        sums, graph_stats = np.asarray(statistics[:5]), np.asarray(statistics[5:])
+        dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
     result = dict(zip(('loss', 'mse', 'mae', 'gene_mean_mse', 'gene_mean_mae'), (sums / cells).tolist()))
     if not cfg['evaluation']['compare_gene_mean_baseline']:
         result.pop('gene_mean_mse')
         result.pop('gene_mean_mae')
-    result.update(cells=cells, masked_targets=targets, cells_per_second=cells / (time.perf_counter() - started))
+    result.update(cells=cells, masked_targets=targets, cells_per_second=cells / elapsed.item())
+    if training:
+        result['optimizer_steps'] = optimizer_steps
     if cfg['evaluation']['log_graph_statistics']:
         result['mean_graph_stats'] = dict(zip(STATS, (graph_stats / cells).tolist()))
     if device.type == 'cuda' and cfg['evaluation']['log_peak_memory']:
-        result['peak_cuda_allocated_bytes'] = torch.cuda.max_memory_allocated(device)
+        memory = torch.tensor([torch.cuda.max_memory_allocated(device), torch.cuda.max_memory_reserved(device),
+                               torch.cuda.get_device_properties(device).total_memory], device=device)
+        peaks = [memory]
+        if distributed:
+            peaks = [torch.empty_like(memory) for _ in range(world_size)]
+            dist.all_gather(peaks, memory)
+        names = ('peak_cuda_allocated_bytes', 'peak_cuda_reserved_bytes', 'device_total_bytes')
+        result['cuda_memory_by_rank'] = [
+            dict(zip(('rank', *names), (gpu_rank, *peak.tolist()))) for gpu_rank, peak in enumerate(peaks)
+        ]
+        for name in names[:2]:
+            result[name] = max(peak[name] for peak in result['cuda_memory_by_rank'])
     return result
 
 
@@ -141,8 +196,20 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
     if not cfg['mask']['enabled']:
         raise ValueError('Training requires expression masking. Cells supports unmasked graphs for encoding.')
     graph, model, training = cfg['graph'], cfg['model'], cfg['training']
+    distributed = dist.is_initialized() and dist.get_world_size() > 1
+    rank = dist.get_rank() if distributed else 0
+    world_size = dist.get_world_size() if distributed else 1
+    grad_accum_steps = training.get('grad_accum_steps', 1)
+    for name, value in [('batch_size', training['batch_size']), ('grad_accum_steps', grad_accum_steps)]:
+        if type(value) is not int or value < 1:
+            raise ValueError(f'{name} must be a positive integer.')
+    max_train_steps = training.get('max_train_steps')
+    if max_train_steps is not None and (type(max_train_steps) is not int or max_train_steps < 1):
+        raise ValueError('max_train_steps must be a positive integer.')
     hierarchy = cfg.get('hierarchical_encoder', {})
     h1 = hierarchy.get('enabled', False)
+    if h1 and distributed:
+        raise ValueError('Distributed training is available for the per-cell HGT variants. Run H1 with one process.')
     if h1 and (graph['fi_mode'] != 'none' or graph.get('visible_gene_budget') is not None
                or model['layers'] != 2 or cfg['loss']['type'] != 'mse'):
         raise ValueError('H1 requires C0 (no FI), two HGT layers and the existing MSE objective.')
@@ -198,9 +265,14 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
     train_datasets = sorted(set(cells.dataset_id.iloc[train_rows].astype(str)))
     validation_datasets = sorted(set(cells.dataset_id.iloc[val_rows].astype(str)))
     hashes = {}
-    for path in [*files, *manifest_files]:
-        with path.open('rb') as handle:
-            hashes[path.name] = hashlib.file_digest(handle, 'sha256').hexdigest()
+    if rank == 0:
+        for path in [*files, *manifest_files]:
+            with path.open('rb') as handle:
+                hashes[path.name] = hashlib.file_digest(handle, 'sha256').hexdigest()
+    if distributed:
+        shared_hashes = [hashes]
+        dist.broadcast_object_list(shared_hashes, src=0, device=device)
+        hashes, = shared_hashes
     checkpoint = output / 'checkpoint.pt'
     state = torch.load(checkpoint, map_location='cpu', weights_only=True) if resume else None
     source = origin = None
@@ -238,9 +310,14 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
     parameters = sum(p.numel() for p in trainable)
     provenance = {'inputs_sha256': hashes, 'reactome': fi_info, 'device': str(device),
                   'source': bundle_info, 'parameters': parameters,
+                  'world_size': world_size, 'per_device_batch_size': training['batch_size'],
+                  'grad_accum_steps': grad_accum_steps,
+                  'effective_batch_size': training['batch_size'] * world_size * grad_accum_steps,
                   'torch': str(torch.__version__)}
     signature = copy.deepcopy(cfg)
     signature['training'].pop('max_epochs')
+    if grad_accum_steps == 1:
+        signature['training'].pop('grad_accum_steps', None)
     if not h1:
         signature.pop('hierarchical_encoder', None)
     if origin:
@@ -250,16 +327,27 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
     if fraction is None:
         for key in ('train_fraction', 'subsets_dir'):
             signature.get('data', {}).pop(key, None)
-    output.mkdir(parents=True, exist_ok=resume)
+    if rank == 0:
+        output.mkdir(parents=True, exist_ok=resume)
     history = []
     if resume:
-        if state['config'] != signature or state['input_hashes'] != hashes or state['fi'] != fi_info:
-            raise ValueError('Resume requires the same inputs, FI and configuration except max_epochs.')
+        if (state['config'] != signature or state['input_hashes'] != hashes or state['fi'] != fi_info
+                or state.get('world_size', 1) != world_size):
+            raise ValueError('Resume requires the same inputs, FI, world size and configuration except max_epochs.')
         network.load_state_dict(state['model'])
         optimizer.load_state_dict(state['optimizer'])
         history = state['history']
-    write_json(output / 'run.json', {'config': cfg, 'context_vocabularies': vocabulary, **provenance})
-    val_loader = DataLoader(val_set, batch_size=training['batch_size'])
+    if rank == 0:
+        write_json(output / 'run.json', {'config': cfg, 'context_vocabularies': vocabulary, **provenance})
+    train_model = network
+    train_sampler = val_sampler = None
+    if distributed:
+        train_model = DistributedDataParallel(
+            network, device_ids=[device.index] if device.type == 'cuda' else None,
+            find_unused_parameters=True, gradient_as_bucket_view=True, broadcast_buffers=False)
+        train_sampler = DistributedSampler(train_set, seed=seed)
+        val_sampler = range(rank, len(val_set), world_size)
+    val_loader = DataLoader(val_set, batch_size=training['batch_size'], sampler=val_sampler)
     train_bank = val_bank = None
     if h1 and len(history) < training['max_epochs']:
         graph_settings = hierarchy['graph']
@@ -271,29 +359,33 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
         val_bank, val_bank_metrics = build_ssl_bank(network, val_loader, val_groups, device)
         refresh = graph_settings['refresh_knn']
     for epoch in range(len(history), training['max_epochs']):
-        torch.manual_seed(seed + epoch)
+        torch.manual_seed(seed + epoch * world_size + rank)
         train_set.epoch = epoch if not h1 or refresh else 0
         if h1 and (train_bank is None or refresh):
             del train_bank
             train_bank, train_bank_metrics = build_ssl_bank(network, ref_loader, train_groups, device)
-        loader = DataLoader(train_set, batch_size=training['batch_size'], shuffle=True,
+        if train_sampler is not None:
+            train_sampler.set_epoch(epoch)
+        loader = DataLoader(train_set, batch_size=training['batch_size'], shuffle=train_sampler is None,
+                            sampler=train_sampler,
                             generator=torch.Generator().manual_seed(seed + epoch))
-        train_scores = epoch_metrics(network, loader, optimizer, baseline, cfg, device, train_bank)
+        train_scores = epoch_metrics(train_model, loader, optimizer, baseline, cfg, device, train_bank)
         val_scores = epoch_metrics(network, val_loader, None, baseline, cfg, device, val_bank)
         result = {'epoch': epoch + 1, 'train': train_scores, 'validation': val_scores}
         if h1:
             result['reference_banks'] = {'train': train_bank_metrics, 'validation': val_bank_metrics}
         history.append(result)
-        temporary = checkpoint.with_suffix('.tmp')
-        torch.save({'config': signature, 'model': network.state_dict(), 'optimizer': optimizer.state_dict(),
-                    'history': history, 'input_hashes': hashes, 'fi': fi_info,
-                    'context_vocabularies': vocabulary,
-                    'training_datasets': sorted(set(train_datasets) | set(origin['training_datasets'])) if h1 else train_datasets,
-                    'c0_origin': origin}, temporary)
-        temporary.replace(checkpoint)
-        write_json(output / 'metrics.json', history)
-        print(f"epoch {epoch + 1}: train MSE {train_scores['mse']:.5f}, "
-              f"validation MSE {val_scores['mse']:.5f}, parameters {parameters:,}", flush=True)
+        if rank == 0:
+            temporary = checkpoint.with_suffix('.tmp')
+            torch.save({'config': signature, 'model': network.state_dict(), 'optimizer': optimizer.state_dict(),
+                        'history': history, 'input_hashes': hashes, 'fi': fi_info, 'world_size': world_size,
+                        'context_vocabularies': vocabulary,
+                        'training_datasets': sorted(set(train_datasets) | set(origin['training_datasets'])) if h1 else train_datasets,
+                        'c0_origin': origin}, temporary)
+            temporary.replace(checkpoint)
+            write_json(output / 'metrics.json', history)
+            print(f"epoch {epoch + 1}: train MSE {train_scores['mse']:.5f}, "
+                  f"validation MSE {val_scores['mse']:.5f}, parameters {parameters:,}", flush=True)
     return history
 
 
@@ -307,6 +399,9 @@ def main():
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--epochs', type=int)
+    parser.add_argument('--batch-size', type=int, help='Cells per device in one forward pass.')
+    parser.add_argument('--grad-accum-steps', type=int, help='Microbatches per optimizer update.')
+    parser.add_argument('--max-train-steps', type=int, help='Limit optimizer updates per epoch for a short probe.')
     parser.add_argument('--train-fraction', type=float)
     parser.add_argument('--subsets', type=Path)
     parser.add_argument('--hierarchy-config', type=Path, help='YAML containing the hierarchical_encoder settings.')
@@ -317,11 +412,31 @@ def main():
         cfg['hierarchical_encoder'] = yaml.safe_load(cli.hierarchy_config.read_text())['hierarchical_encoder']
     if cli.epochs is not None:
         cfg['training']['max_epochs'] = cli.epochs
+    for option in ('batch_size', 'grad_accum_steps', 'max_train_steps'):
+        value = getattr(cli, option)
+        if value is not None:
+            cfg['training'][option] = value
     if cli.train_fraction is not None:
         cfg['data']['train_fraction'] = cli.train_fraction
     if cli.subsets is not None:
         cfg['data']['subsets_dir'] = str(cli.subsets)
-    run(cli.data, cli.output, cfg, cli.variant, cli.fi, cli.device, cli.resume, cli.c0_checkpoint)
+    device = cli.device
+    if int(os.environ.get('WORLD_SIZE', '1')) > 1:
+        local_rank = int(os.environ['LOCAL_RANK'])
+        if device == 'cuda' or (device == 'auto' and torch.cuda.is_available()):
+            if local_rank >= torch.cuda.device_count():
+                raise ValueError('Request one visible CUDA GPU per torchrun process.')
+            torch.cuda.set_device(local_rank)
+            device = f'cuda:{local_rank}'
+            dist.init_process_group('nccl')
+        else:
+            device = 'cpu'
+            dist.init_process_group('gloo')
+    try:
+        run(cli.data, cli.output, cfg, cli.variant, cli.fi, device, cli.resume, cli.c0_checkpoint)
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 if __name__ == '__main__':

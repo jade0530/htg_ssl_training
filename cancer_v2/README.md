@@ -151,6 +151,70 @@ and exact bundle membership before invoking the trainer.
 qsub katana_train_c0.pbs
 ```
 
+### Two GPUs and smaller batches
+
+The launcher uses one GPU by default. On a single node, set `TRAIN_GPUS=2`
+and request two GPUs to launch two synchronized PyTorch DDP processes. Each
+rank loads a host copy of the CSR matrix. For the 50% pilot, two copies
+alone use approximately 129 GiB before metadata and loading overhead.
+
+The effective batch size is cells per GPU × GPUs × accumulation steps.
+These settings all target eight cells per optimizer update. The last
+partial update is weighted by its actual cell count.
+
+| Configuration | `TRAIN_GPUS` | `TRAIN_BATCH_SIZE` | `TRAIN_GRAD_ACCUM_STEPS` |
+| --- | ---: | ---: | ---: |
+| Single GPU | 1 | 8 | 1 |
+| Two GPUs | 2 | 4 | 1 |
+| Smaller single-GPU batch | 1 | 1 | 8 |
+| Smaller two-GPU batch | 2 | 1 | 4 |
+
+Run 100 optimizer updates and the full validation set to compare throughput
+and per-GPU memory. The host-memory request below is an estimate for the
+two-rank 50% pilot.
+
+```bash
+qsub -l select=1:ncpus=8:mem=180gb:ngpus=2 \
+  -v TRAIN_GPUS=2,TRAIN_BATCH_SIZE=4,TRAIN_EPOCHS=1,TRAIN_MAX_STEPS=100 \
+  katana_train_c0.pbs
+```
+
+To probe a 2 GiB card with one cell per forward pass on a single GPU, use
+eight accumulation steps. For a two-GPU probe with the same effective
+batch, add `TRAIN_GPUS=2`, use four accumulation steps, and request the
+two-GPU allocation above.
+
+```bash
+qsub -v TRAIN_BATCH_SIZE=1,TRAIN_GRAD_ACCUM_STEPS=8,TRAIN_EPOCHS=1,TRAIN_MAX_STEPS=100 \
+  katana_train_c0.pbs
+```
+
+Review `cells_per_second` and `cuda_memory_by_rank` in the run's
+`metrics.json`. PyTorch reports peak allocated and reserved bytes for
+each GPU. Check device usage on the target hardware as CUDA and NCCL can
+use memory outside the PyTorch allocator. DDP keeps a model replica on each
+GPU. Remove `TRAIN_MAX_STEPS` for a full training pass in a new run.
+
+### Run on a local machine
+
+Activate the project's Python environment and stage the same manifest folder
+and expression bundle. The local launcher uses CUDA and one GPU by default.
+Use `TRAIN_DATA` and `TRAIN_SUBSETS` if your files are elsewhere.
+
+```bash
+bash train_c0_local.sh --preflight-only
+
+# Two GPUs, four cells per GPU
+TRAIN_GPUS=2 TRAIN_EPOCHS=1 TRAIN_MAX_STEPS=100 bash train_c0_local.sh
+
+# One GPU, one cell per forward pass, eight accumulation steps
+TRAIN_GRAD_ACCUM_STEPS=8 TRAIN_EPOCHS=1 TRAIN_MAX_STEPS=100 bash train_c0_local.sh
+```
+
+`TRAIN_DEVICE=cpu` selects CPU training. `TRAIN_OUTPUT` sets the run directory.
+The default is a new directory under `runs/`. Each DDP process needs its own
+host copy of the expression matrix, including for short training probes.
+
 Once per-cell predictions exist, use `python subsets.py cancer-v2 metrics
 scores.csv data/cancer_v2/shared_split_wu_holdout/pilot_10x/split_manifest.parquet metrics.csv
 --metrics mse` for both cell-weighted and study-macro metrics.

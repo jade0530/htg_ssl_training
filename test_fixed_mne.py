@@ -1,6 +1,9 @@
 import copy
 import json
 from pathlib import Path
+import socket
+import subprocess
+import sys
 
 import numpy as np
 import pandas as pd
@@ -221,6 +224,78 @@ def test_c0b_training_persists_the_gene_budget(fixture, tmp_path):
     saved = json.loads((output / 'run.json').read_text())
     assert saved['config']['graph']['visible_gene_budget'] == 512
     assert saved['config']['graph']['fi_mode'] == 'none'
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason='Requires a CPU Gloo process group.')
+@pytest.mark.parametrize(('train_cells', 'batch_size', 'accum_steps'), [(8, 4, 1), (5, 2, 2)])
+def test_c0b_ddp_accumulation_matches_single_process(fixture, tmp_path, train_cells, batch_size, accum_steps):
+    try:
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+    except PermissionError:
+        pytest.skip('The DDP test requires local loopback access.')
+    cfg, data = fixture
+    # Five training cells produce a partial update and a padding-only
+    # microbatch on rank 1. Validation is also uneven across the two ranks.
+    validation_cells = 3
+    cell_count = train_cells + validation_cells
+    counts = sparse.vstack([data.counts] * ((cell_count + 1) // 2), format='csr')[:cell_count]
+    sparse.save_npz(tmp_path / 'counts.npz', counts)
+    pd.DataFrame({'feature_id': list('ABCDEF')}).to_csv(tmp_path / 'genes.csv', index=False)
+    pd.DataFrame({'split': ['train'] * train_cells + ['validation'] * validation_cells,
+                  'dataset_id': ['a'] * train_cells + ['b'] * validation_cells,
+                  'tissue': (['lung', 'skin'] * cell_count)[:cell_count], 'disease': ['cancer'] * cell_count}).to_csv(
+        tmp_path / 'cells.csv', index=False)
+    (tmp_path / 'provenance.json').write_text('{}')
+    cfg['training'].update(max_epochs=2, batch_size=8, cpu_threads=1)
+    config = tmp_path / 'config.yaml'
+    config.write_text(yaml.safe_dump(cfg))
+    single = tmp_path / 'single'
+    expected = run(tmp_path, single, cfg, 'C0-B', device_name='cpu')
+    ddp = tmp_path / 'ddp'
+    repo = Path(__file__).resolve().parent
+    subprocess.run([
+        sys.executable, '-m', 'torch.distributed.run', '--standalone', '--nproc-per-node=2',
+        str(repo / 'train.py'), str(tmp_path), str(ddp), '--config', str(config), '--variant', 'C0-B',
+        '--device', 'cpu', '--batch-size', str(batch_size), '--grad-accum-steps', str(accum_steps),
+    ], check=True, cwd=repo, timeout=120)
+    metrics = json.loads((ddp / 'metrics.json').read_text())
+    for found, reference in zip(metrics, expected, strict=True):
+        assert found['train']['cells'] == train_cells
+        assert found['validation']['cells'] == validation_cells
+        assert found['train']['optimizer_steps'] == 1
+        for split in ('train', 'validation'):
+            assert found[split]['masked_targets'] == reference[split]['masked_targets']
+            assert found[split]['mse'] == pytest.approx(reference[split]['mse'], rel=1e-5)
+    info = json.loads((ddp / 'run.json').read_text())
+    assert info['world_size'] == 2 and info['effective_batch_size'] == 8
+    weights = torch.load(ddp / 'checkpoint.pt', weights_only=True, map_location='cpu')['model']
+    reference = torch.load(single / 'checkpoint.pt', weights_only=True, map_location='cpu')['model']
+    torch.testing.assert_close(weights, reference, atol=3e-5, rtol=1e-4)
+
+
+def test_c0b_single_device_accumulation_and_step_limit(fixture, tmp_path):
+    cfg, data = fixture
+    sparse.save_npz(tmp_path / 'counts.npz', sparse.vstack([data.counts] * 7, format='csr'))
+    pd.DataFrame({'feature_id': list('ABCDEF')}).to_csv(tmp_path / 'genes.csv', index=False)
+    pd.DataFrame({'split': ['train'] * 13 + ['validation'], 'dataset_id': ['a'] * 13 + ['b']}).to_csv(
+        tmp_path / 'cells.csv', index=False)
+    (tmp_path / 'provenance.json').write_text('{}')
+    cfg['training'].update(max_epochs=1, batch_size=8)
+    single = run(tmp_path, tmp_path / 'single', cfg, 'C0-B', device_name='cpu')
+    cfg['training'].update(batch_size=2, grad_accum_steps=4)
+    accumulated = run(tmp_path, tmp_path / 'accumulated', cfg, 'C0-B', device_name='cpu')
+    assert accumulated[0]['train']['cells'] == 13
+    assert accumulated[0]['train']['optimizer_steps'] == 2
+    cfg['training']['max_train_steps'] = 1
+    probe = run(tmp_path, tmp_path / 'probe', cfg, 'C0-B', device_name='cpu')
+    assert probe[0]['train']['cells'] == 8
+    assert probe[0]['train']['optimizer_steps'] == 1
+    assert probe[0]['validation']['cells'] == 1
+    assert accumulated[0]['validation']['mse'] == pytest.approx(single[0]['validation']['mse'], rel=1e-5)
+    weights = torch.load(tmp_path / 'accumulated/checkpoint.pt', weights_only=True, map_location='cpu')['model']
+    reference = torch.load(tmp_path / 'single/checkpoint.pt', weights_only=True, map_location='cpu')['model']
+    torch.testing.assert_close(weights, reference, atol=3e-5, rtol=1e-4)
 
 
 def test_metadata_selection_retains_nonmalignant_and_excludes_confirmed_gondal(tmp_path):

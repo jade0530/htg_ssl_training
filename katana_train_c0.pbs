@@ -16,7 +16,25 @@ subsets="${TRAIN_SUBSETS:-data/cancer_v2/shared_split_wu_holdout/pilot_10x}"
 fraction="${TRAIN_FRACTION:-0.50}"
 config="${TRAIN_CONFIG:-config.yaml}"
 output="${TRAIN_OUTPUT:-runs/c0b_${PBS_JOBID:?Missing PBS job ID}}"
-batch_size="${TRAIN_BATCH_SIZE:-8}"
+batch_size="${TRAIN_BATCH_SIZE:-}"
+gpu_count="${TRAIN_GPUS:-1}"
+accum_steps="${TRAIN_GRAD_ACCUM_STEPS:-1}"
+if [[ ! $gpu_count =~ ^[1-9][0-9]*$ || ! $accum_steps =~ ^[1-9][0-9]*$ ]]; then
+    echo "TRAIN_GPUS and TRAIN_GRAD_ACCUM_STEPS must be positive integers." >&2
+    exit 1
+fi
+if [[ -z $batch_size ]]; then
+    microbatches_per_update=$((gpu_count * accum_steps))
+    if (( 8 % microbatches_per_update != 0 )); then
+        echo "Set TRAIN_BATCH_SIZE explicitly for this GPU and accumulation configuration." >&2
+        exit 1
+    fi
+    batch_size=$((8 / microbatches_per_update))
+fi
+if [[ ! $batch_size =~ ^[1-9][0-9]*$ ]]; then
+    echo "TRAIN_BATCH_SIZE must be a positive integer." >&2
+    exit 1
+fi
 
 for path in train.py subsets.py "$config" "$data/counts.npz" "$data/cells.csv" "$data/genes.csv" "$data/provenance.json"; do
     if [[ ! -r "$path" ]]; then
@@ -29,23 +47,6 @@ export OMP_NUM_THREADS=4
 export OPENBLAS_NUM_THREADS=4
 export MKL_NUM_THREADS=4
 
-job_config=$(mktemp)
-trap 'rm -f -- "$job_config"' EXIT
-python - "$config" "$job_config" "$batch_size" <<'PY'
-from pathlib import Path
-import sys
-
-import yaml
-
-source, destination, batch_size = sys.argv[1:]
-batch_size = int(batch_size)
-if batch_size < 1:
-    raise SystemExit("TRAIN_BATCH_SIZE must be a positive integer.")
-config = yaml.safe_load(Path(source).read_text())
-config["training"]["batch_size"] = batch_size
-Path(destination).write_text(yaml.safe_dump(config, sort_keys=False))
-PY
-
 python -u subsets.py cancer-v2 preflight "$subsets" --bundle "$data" --fraction "$fraction"
 
 echo "===== HGT SSL: Cancer v2 C0-B (K=512) ====="
@@ -55,15 +56,25 @@ echo "Data: $data"
 echo "Subsets: $subsets"
 echo "Training fraction: $fraction"
 echo "Output: $output"
-echo "Batch size: $batch_size"
+echo "GPUs: $gpu_count"
+echo "Cells per GPU per forward pass: $batch_size"
+echo "Gradient accumulation steps: $accum_steps"
+echo "Effective batch size: $((batch_size * gpu_count * accum_steps))"
 python --version
 nvidia-smi
 
-set -- "$data" "$output" --config "$job_config" --variant C0-B --device cuda \
-    --train-fraction "$fraction" --subsets "$subsets"
+set -- "$data" "$output" --config "$config" --variant C0-B --device cuda \
+    --train-fraction "$fraction" --subsets "$subsets" --batch-size "$batch_size" --grad-accum-steps "$accum_steps"
 if [[ -n "${TRAIN_EPOCHS:-}" ]]; then
     set -- "$@" --epochs "$TRAIN_EPOCHS"
 fi
-python -u train.py "$@"
+if [[ -n ${TRAIN_MAX_STEPS:-} ]]; then
+    set -- "$@" --max-train-steps "$TRAIN_MAX_STEPS"
+fi
+if (( gpu_count > 1 )); then
+    python -u -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node="$gpu_count" train.py "$@"
+else
+    python -u train.py "$@"
+fi
 
 echo "Finished: $(date)"
