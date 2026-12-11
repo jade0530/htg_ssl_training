@@ -1,0 +1,60 @@
+cohort:
+  audit_focus_dataset_ids:
+    - 37a17b78-4864-4a42-b67b-31c00962795a
+    - 5c97eeeb-7e52-44b3-b010-b832b1f5424c
+    - 9f222629-9e39-47d0-b83f-e08d610c7479
+    - 19053a82-9c89-4fb8-bd19-d7b1800b0b7b
+    - 2f05ab20-a092-4bab-9276-3e0eb24e3fee
+    - 595c9010-99ec-462d-b6a1-2b2fe5407871
+    - 7bb64315-9e5a-41b9-9235-59acf9642a3e
+    - 0bf30b02-db97-4560-b9cd-0fe3588892af
+    - 4e74d843-8d7a-497a-918a-f079ef141b6d
+    - 80d7111d-f9fe-49fd-871e-6e618312c341
+    - 248cf7bf-508b-4c28-a2fd-cabe2ab956aa
+  audit_new_neoplastic_dataset_ids:
+    - 56c4912d-2bae-4b64-98f2-af8a84389208
+    - afae4675-434d-4e89-b5ce-2854c9dc38a3
+    - 145dcf6a-2461-4fa3-a0af-7fc56db0bd33
+    - 21722308-5091-4b63-9c07-4f116ab9a7b3
+    - d9f3a82c-24bb-4277-b715-8ec92a33dd32
+    - 4a5b00e0-1ba3-4fd4-af89-d3512eb20720
+    - ec6ceff8-c8bc-488d-b6bf-30df2fa92169
+    - be884a28-0eac-4eca-9c23-1294a93cf56e
+  sample_review_required_dataset_ids:
+    - 9f222629-9e39-47d0-b83f-e08d610c7479
+    - 19053a82-9c89-4fb8-bd19-d7b1800b0b7b
+    - 7bb64315-9e5a-41b9-9235-59acf9642a3e
+    - 0bf30b02-db97-4560-b9cd-0fe3588892af
+    - 56c4912d-2bae-4b64-98f2-af8a84389208
+    - be884a28-0eac-4eca-9c23-1294a93cf56e
+    - 4a5b00e0-1ba3-4fd4-af89-d3512eb20720
+    - d9f3a82c-24bb-4277-b715-8ec92a33dd32
+  exclusions:
+    37a17b78-4864-4a42-b67b-31c00962795a: Incidental brain neoplasm annotations in Lee et al. non-cancer prefrontal cortex MSSM cohort, audit and DOI 10.1101/2024.10.31.24316513
+    5c97eeeb-7e52-44b3-b010-b832b1f5424c: Incidental brain neoplasm annotation in Lee et al. non-cancer prefrontal cortex HBCC cohort, audit and DOI 10.1101/2024.10.31.24316513
+    2f05ab20-a092-4bab-9276-3e0eb24e3fee: COVID-19 frontal cortex cohort with incidental extracranial cancer, audit and DOI 10.1038/s41586-021-03710-0
+    595c9010-99ec-462d-b6a1-2b2fe5407871: COVID-19 choroid plexus cohort with incidental extracranial cancer, audit and DOI 10.1038/s41586-021-03710-0
+    4e74d843-8d7a-497a-918a-f079ef141b6d: Normal nutrient absorption study with unrelated resection margins, audit and DOI 10.1084/jem.20191130
+    80d7111d-f9fe-49fd-871e-6e618312c341: Normal nutrient absorption study with unrelated resection margins, audit and DOI 10.1084/jem.20191130
+    248cf7bf-508b-4c28-a2fd-cabe2ab956aa: Normal nutrient absorption study with unrelated resection margins, audit and DOI 10.1084/jem.20191130
+    75011e96-ba37-4977-a539-fbf9f66a5e37: Compartment view of Chen atlas, retain only all-cell view to avoid duplicate sampling
+    5a9cfb44-494a-4540-8db8-7143b1bb5a6f: Compartment view of Chen atlas, retain only all-cell view to avoid duplicate sampling
+    ed880090-465d-4477-9d98-70838ca288e3: Compartment view of Chen atlas, retain only all-cell view to avoid duplicate sampling
+    34f5307e-7b4d-4a48-b68f-2ba844c6414b: Frozen view shares source patients with the retained fresh Klughammer view
+    7b95971d-05e6-4060-9e52-f7148050bbba: Macrophage view of the Yu neuroblastoma cohort, retain its all-cell dataset
+    232e432a-cef1-4654-8850-3c80244c1a0c: Neoplastic-only view of the Yu neuroblastoma cohort, retain its all-cell dataset
+split:
+  seed: 42
+  validation_collection_fraction: 0.2
+  validation_cells: 10000
+  size_matched_training_cells: 100000
+  test_collection_ids:
+    - cee845e3-ec04-4781-9e2a-28734bb4f7ba
+  test_evidence: Yu et al. high-risk neuroblastoma cohort of 22 longitudinally profiled CHOP patients, DOI 10.1038/s41588-025-02158-6. Entire all-cell collection reserved before model fitting.
+  reserved_ici_dataset_ids:
+    - 7b20c613-9add-43d1-87e9-defd3d9b9f8c
+  reserved_ici_collection_ids:
+    - 61e422dd-c9cd-460e-9b91-72d9517348ef
+  reserved_ici_inventory_complete: false
+  reserved_ici_patient_ids: []
+  reserved_ici_sample_ids: []

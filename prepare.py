@@ -302,4 +302,11 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    import sys
+
+    if sys.argv[1:2] == ['cancer-v2']:
+        from cancer_v2.cli import main as cancer_v2_main
+
+        cancer_v2_main(sys.argv[2:])
+    else:
+        main()

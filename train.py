@@ -13,6 +13,7 @@ import torch
 from torch_geometric.loader import DataLoader
 import yaml
 
+from hierarchical import FrozenHierarchy, build_ssl_bank, reference_groups
 from model import Cells, HGT, VARIANTS, per_cell_mean, reconstruction_loss
 from prepare import reactome, write_json
 from subsets import get_manifest_rows, manifest_path
@@ -46,7 +47,7 @@ def gene_mean(counts, train_rows):
                                   where=seen > 0), dtype=torch.float32)
 
 
-def epoch_metrics(model, loader, optimizer, baseline, cfg, device):
+def epoch_metrics(model, loader, optimizer, baseline, cfg, device, bank=None):
     training = optimizer is not None
     model.train(training)
     training_cfg = cfg['training']
@@ -66,7 +67,7 @@ def epoch_metrics(model, loader, optimizer, baseline, cfg, device):
         target = batch['gene'].target
         with torch.set_grad_enabled(training):
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16):
-                predictions, owner, ids = model(batch)
+                predictions, owner, ids = model(batch) if bank is None else model(batch, bank)
             loss = reconstruction_loss(predictions, target, owner, size, cfg['loss'])
             if not torch.isfinite(loss):
                 raise FloatingPointError('Non-finite reconstruction loss.')
@@ -98,13 +99,45 @@ def epoch_metrics(model, loader, optimizer, baseline, cfg, device):
     return result
 
 
-def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=False):
+def frozen_checkpoint(path, cfg, hashes, bundle_train_datasets, validation_datasets):
+    if path is None:
+        raise ValueError('H1 requires a pretrained C0 checkpoint via --c0-checkpoint.')
+    source = torch.load(path, map_location='cpu', weights_only=True)
+    source_cfg = source['config']
+    if (source_cfg['graph']['fi_mode'] != 'none'
+            or source_cfg.get('hierarchical_encoder', {}).get('enabled', False)
+            or source_cfg['model'] != cfg['model'] or source_cfg['nodes'] != cfg['nodes']):
+        raise ValueError('H1 requires a C0 checkpoint with matching HGT model and node settings.')
+    if source['input_hashes']['genes.csv'] != hashes['genes.csv']:
+        raise ValueError('Pretrained C0 gene vocabulary differs from the H1 bundle.')
+    learned_from = source.get('training_datasets')
+    if learned_from is None:
+        if source['input_hashes']['cells.csv'] != hashes['cells.csv']:
+            raise ValueError('C0 training studies cannot be verified without its original cell metadata.')
+        learned_from = bundle_train_datasets
+    if set(learned_from) & set(validation_datasets):
+        raise ValueError('Pretrained C0 training datasets overlap the H1 validation datasets.')
+    with Path(path).open('rb') as handle:
+        origin = {
+            'sha256': hashlib.file_digest(handle, 'sha256').hexdigest(),
+            'training_datasets': sorted(set(learned_from)),
+        }
+    return source, origin
+
+
+def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=False, c0_checkpoint=None):
     cfg = copy.deepcopy(cfg)
     if variant:
         cfg['graph']['fi_mode'], cfg['graph']['fi_relation_mode'] = VARIANTS[variant]
     if not cfg['mask']['enabled']:
         raise ValueError('Training requires expression masking. Cells supports unmasked graphs for encoding.')
     graph, model, training = cfg['graph'], cfg['model'], cfg['training']
+    hierarchy = cfg.get('hierarchical_encoder', {})
+    h1 = hierarchy.get('enabled', False)
+    if h1 and (graph['fi_mode'] != 'none' or model['layers'] != 2 or cfg['loss']['type'] != 'mse'):
+        raise ValueError('H1 requires C0 (no FI), two HGT layers and the existing MSE objective.')
+    if c0_checkpoint is not None and (not h1 or resume):
+        raise ValueError('--c0-checkpoint applies when starting a new H1 run.')
     if graph['fi_mode'] not in {v[0] for v in VARIANTS.values()} or graph['fi_relation_mode'] not in {'shared', 'split'}:
         raise ValueError('Invalid FI mode or relation mode.')
     if graph['max_gg_edges'] < 0 or not 0 <= cfg['mask']['probability'] <= 1:
@@ -148,32 +181,64 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
     if graph['fi_mode'] != 'none' and fi is None:
         raise ValueError('Provide a versioned Reactome FI file with --fi.')
     adjacency, fi_info = reactome(fi, genes) if graph['fi_mode'] != 'none' else ({}, None)
-    contexts, vocabulary = context_encoding(cells, train_rows, fixed_vocabulary)
-    train_set = Cells(counts, contexts, train_rows, adjacency, cfg, training=True, cell_keys=cell_keys)
-    val_set = Cells(counts, contexts, val_rows, adjacency, cfg, cell_keys=cell_keys)
-    baseline = gene_mean(counts, train_rows).to(device)
-    torch.manual_seed(seed)
-    network = HGT(len(genes), [len(values) + 2 for values in vocabulary.values()], cfg).to(device)
-    optimizer = torch.optim.AdamW(network.parameters(), lr=training['learning_rate'],
-                                  weight_decay=training['weight_decay'])
-    parameters = sum(p.numel() for p in network.parameters() if p.requires_grad)
+    train_datasets = sorted(set(cells.dataset_id.iloc[train_rows].astype(str)))
+    validation_datasets = sorted(set(cells.dataset_id.iloc[val_rows].astype(str)))
     hashes = {}
     for path in [*files, *manifest_files]:
         with path.open('rb') as handle:
             hashes[path.name] = hashlib.file_digest(handle, 'sha256').hexdigest()
+    checkpoint = output / 'checkpoint.pt'
+    state = torch.load(checkpoint, map_location='cpu', weights_only=True) if resume else None
+    source = origin = None
+    if h1:
+        if resume:
+            origin = state['c0_origin']
+            fixed_vocabulary = state['context_vocabularies']
+        else:
+            bundle_train = np.flatnonzero(cells.split == 'train')
+            bundle_train_datasets = set(cells.dataset_id.iloc[bundle_train].astype(str))
+            source, origin = frozen_checkpoint(c0_checkpoint, cfg, hashes, bundle_train_datasets,
+                                               validation_datasets)
+            fixed_vocabulary = source.get('context_vocabularies')
+            if fixed_vocabulary is None:
+                if (source['input_hashes']['cells.csv'] != hashes['cells.csv']
+                        or source['config'].get('data', {}).get('train_fraction') is not None):
+                    raise ValueError('C0 checkpoint lacks a verifiable context vocabulary.')
+                _, fixed_vocabulary = context_encoding(cells, bundle_train)
+
+    contexts, vocabulary = context_encoding(cells, train_rows, fixed_vocabulary)
+    train_set = Cells(counts, contexts, train_rows, adjacency, cfg, training=True,
+                      cell_keys=cell_keys, normalize_visible=h1)
+    val_set = Cells(counts, contexts, val_rows, adjacency, cfg, cell_keys=cell_keys, normalize_visible=h1)
+    baseline = gene_mean(counts, train_rows).to(device)
+    torch.manual_seed(seed)
+    network = HGT(len(genes), [len(values) + 2 for values in vocabulary.values()], cfg)
+    if source is not None:
+        network.load_state_dict(source['model'])
+    if h1:
+        network = FrozenHierarchy(network, cfg)
+    network.to(device)
+    trainable = [p for p in network.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable if h1 else network.parameters(), lr=training['learning_rate'],
+                                  weight_decay=training['weight_decay'])
+    parameters = sum(p.numel() for p in trainable)
     provenance = {'inputs_sha256': hashes, 'reactome': fi_info, 'device': str(device),
                   'source': json.loads(files[3].read_text()), 'parameters': parameters,
                   'torch': str(torch.__version__)}
     signature = copy.deepcopy(cfg)
     signature['training'].pop('max_epochs')
+    if not h1:
+        signature.pop('hierarchical_encoder', None)
+    if origin:
+        provenance['c0_origin'] = origin
+        provenance['validation_reference'] = 'transductive_within_validation_split'
+
     if fraction is None:
         for key in ('train_fraction', 'subsets_dir'):
             signature.get('data', {}).pop(key, None)
     output.mkdir(parents=True, exist_ok=resume)
-    checkpoint = output / 'checkpoint.pt'
     history = []
     if resume:
-        state = torch.load(checkpoint, map_location=device, weights_only=True)
         if state['config'] != signature or state['input_hashes'] != hashes or state['fi'] != fi_info:
             raise ValueError('Resume requires the same inputs, FI and configuration except max_epochs.')
         network.load_state_dict(state['model'])
@@ -181,20 +246,36 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
         history = state['history']
     write_json(output / 'run.json', {'config': cfg, 'context_vocabularies': vocabulary, **provenance})
     val_loader = DataLoader(val_set, batch_size=training['batch_size'])
+    train_bank = val_bank = None
+    if h1 and len(history) < training['max_epochs']:
+        graph_settings = hierarchy['graph']
+        groups = {'scope': graph_settings['neighbor_scope'],
+                  'study_column': graph_settings.get('study_column', 'dataset_id')}
+        train_groups = reference_groups(cells.iloc[train_rows], **groups)
+        val_groups = reference_groups(cells.iloc[val_rows], **groups)
+        ref_loader = DataLoader(train_set, batch_size=training['batch_size'])
+        val_bank, val_bank_metrics = build_ssl_bank(network, val_loader, val_groups, device)
+        refresh = graph_settings['refresh_knn']
     for epoch in range(len(history), training['max_epochs']):
         torch.manual_seed(seed + epoch)
-        train_set.epoch = epoch
+        train_set.epoch = epoch if not h1 or refresh else 0
+        if h1 and (train_bank is None or refresh):
+            del train_bank
+            train_bank, train_bank_metrics = build_ssl_bank(network, ref_loader, train_groups, device)
         loader = DataLoader(train_set, batch_size=training['batch_size'], shuffle=True,
                             generator=torch.Generator().manual_seed(seed + epoch))
-        train_scores = epoch_metrics(network, loader, optimizer, baseline, cfg, device)
-        val_scores = epoch_metrics(network, val_loader, None, baseline, cfg, device)
+        train_scores = epoch_metrics(network, loader, optimizer, baseline, cfg, device, train_bank)
+        val_scores = epoch_metrics(network, val_loader, None, baseline, cfg, device, val_bank)
         result = {'epoch': epoch + 1, 'train': train_scores, 'validation': val_scores}
+        if h1:
+            result['reference_banks'] = {'train': train_bank_metrics, 'validation': val_bank_metrics}
         history.append(result)
         temporary = checkpoint.with_suffix('.tmp')
         torch.save({'config': signature, 'model': network.state_dict(), 'optimizer': optimizer.state_dict(),
                     'history': history, 'input_hashes': hashes, 'fi': fi_info,
                     'context_vocabularies': vocabulary,
-                    'training_datasets': sorted(cells.dataset_id.iloc[train_rows].unique())}, temporary)
+                    'training_datasets': sorted(set(train_datasets) | set(origin['training_datasets'])) if h1 else train_datasets,
+                    'c0_origin': origin}, temporary)
         temporary.replace(checkpoint)
         write_json(output / 'metrics.json', history)
         print(f"epoch {epoch + 1}: train MSE {train_scores['mse']:.5f}, "
@@ -214,15 +295,19 @@ def main():
     parser.add_argument('--epochs', type=int)
     parser.add_argument('--train-fraction', type=float)
     parser.add_argument('--subsets', type=Path)
+    parser.add_argument('--hierarchy-config', type=Path, help='YAML containing the hierarchical_encoder settings.')
+    parser.add_argument('--c0-checkpoint', type=Path)
     cli = parser.parse_args()
     cfg = yaml.safe_load(cli.config.read_text())
+    if cli.hierarchy_config is not None:
+        cfg['hierarchical_encoder'] = yaml.safe_load(cli.hierarchy_config.read_text())['hierarchical_encoder']
     if cli.epochs is not None:
         cfg['training']['max_epochs'] = cli.epochs
     if cli.train_fraction is not None:
         cfg['data']['train_fraction'] = cli.train_fraction
     if cli.subsets is not None:
         cfg['data']['subsets_dir'] = str(cli.subsets)
-    run(cli.data, cli.output, cfg, cli.variant, cli.fi, cli.device, cli.resume)
+    run(cli.data, cli.output, cfg, cli.variant, cli.fi, cli.device, cli.resume, cli.c0_checkpoint)
 
 
 if __name__ == '__main__':

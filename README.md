@@ -13,7 +13,22 @@ python -m pip install -r requirements.txt
 python -m pytest -q
 ```
 
-## Data selection and pilot
+## Default pretraining cohort
+
+The default pretraining cohort is the **Cancer v2 five-assay 10x pilot**.
+It contains **6,737,598** primary human RNA cells with a positive raw library
+size and an exact malignant MONDO match. The all-assay source contains
+**8,343,543** cells. Both counts refer to the frozen Census `2025-11-08`
+source manifests before holdouts and splitting. Cell-type labels do not enter
+selection.
+
+Both assay scopes use the same collection assignment and the same 10,000
+validation cells drawn from the 10x pilot. The Katana C0 script defaults to
+the pilot's 1% training fraction and checks the shared split and expression
+bundle before starting training. Follow the [Cancer v2 cohort and pilot
+instructions](cancer_v2/README.md) for the exact paths and commands.
+
+## Archived v0 data selection and pilot
 
 ```bash
 python prepare.py select data/selection
@@ -86,6 +101,9 @@ Both methods use the same seeded Scanpy neighbourhood and Leiden settings. By de
 
 ## Nested CELLxGENE pretraining scales
 
+For Cancer v2, generate the fraction manifests from the
+[malignant MONDO cohort](cancer_v2/README.md#freeze-splits-and-prepare-the-1-pilot).
+The commands below reproduce the archived v0 pipeline.
 Run from the package directory after the original `prepare.py select data/selection`
 step. Generate the six ordered manifests using metadata from the pinned release.
 
@@ -94,14 +112,6 @@ python subsets.py generate data/selection data/subsets --seed 42
 python subsets.py fetch data/subsets data/train_1pct --fraction 0.01
 python train.py data/train_1pct runs/c0_1pct_smoke --variant C0 --train-fraction 0.01 \
     --subsets data/subsets --epochs 1
-```
-
-On Katana the C0 PBS script accepts the same selection through environment
-variables. Set the walltime for the intended number of epochs in your copy
-of the PBS script before submitting.
-
-```bash
-qsub -v TRAIN_DATA=data/train_1pct,TRAIN_FRACTION=0.01,TRAIN_EPOCHS=1 katana_train_c0.pbs
 ```
 
 Generation reuses the exact filtered dataset pool and the original split
@@ -130,3 +140,73 @@ caches. Every prepared fraction includes the shared validation rows. The
 manifest-generation step reads metadata only. Fetch and training still use
 the existing in-memory sparse bundle format. Provision RAM and storage for the
 chosen fraction, especially at the larger scales.
+
+## OncoGraphFM H1 cell–cell encoder
+
+H1 initializes from a pretrained C0 checkpoint and freezes the per-cell HGT
+encoder and gene embeddings. It trains the original expression decoder and a
+mean-aggregation PyG GraphSAGE encoder. The decoder receives the sum of the
+original HGT embedding and the scaled GraphSAGE output. The supervised signal
+remains the per-cell mean MSE on masked expression targets.
+
+Start with a C0 checkpoint from data whose training datasets are disjoint from
+the H1 validation datasets. The gene vocabulary and HGT model settings must
+match. For the nested 1% pilot, pass the same fraction and subset directory
+used to prepare the bundle.
+
+```bash
+python train.py data/train_1pct runs/h1_k5 --variant C0 \
+  --train-fraction 0.01 --subsets data/subsets \
+  --hierarchy-config configs/h1-k5.yaml --c0-checkpoint runs/c0/checkpoint.pt
+```
+
+Use `configs/h1-k10.yaml` for ten neighbours or `configs/h1-k5-2l.yaml` for
+two GraphSAGE layers. The YAML controls the neighbour count, number of layers,
+hidden dimension and residual scale. Without a hierarchy configuration the
+same command-line interface runs the existing per-cell model. To resume H1,
+reuse the same data and settings with `--resume` and omit `--c0-checkpoint`.
+The H1 checkpoint includes the complete model, optimizer state, training
+dataset IDs from both stages, and the source checkpoint hash.
+
+### Neighbour retrieval and masked inputs
+
+H1 builds exact cosine kNN in bounded query and reference blocks over an entire
+reference population, with directed edges from neighbours into each query.
+`within_study` groups by dataset ID by default and can use another prepared
+metadata column via `study_column`. `within_split` allows neighbours across
+studies in the same split. Both settings keep train, validation and test
+populations separate. Self-neighbours are excluded. Small groups have at most
+one fewer neighbour than their cell count. A singleton uses the SAGE root
+transform and residual. GraphSAGE retrieves the incoming neighbourhood up to
+its configured depth for each optimization minibatch. Exact retrieval uses
+bounded similarity blocks and still takes quadratic compute in each group.
+
+H1 computes each reference embedding from the same masked input used for its
+reconstruction. Encoder expression is normalized over visible counts only.
+The existing reconstruction targets keep their original full-library
+log-normalization. This makes H1 retrieval and prediction invariant to changing
+masked raw counts when the detection pattern is held fixed. Masking status,
+gene identity and context remain observable. Fixed reference banks also fix
+the H1 training masks for the run. Setting `refresh_knn: true` rebuilds the
+training bank with a new mask schedule each epoch. Validation uses a single
+fixed mask schedule and a separate validation-only reference bank.
+`metrics.json` records reconstruction throughput, reference build time, edge
+counts and peak allocated CUDA memory when running on CUDA.
+
+### Frozen clustering inference
+
+Add an H1 entry to the existing clustering YAML `models` mapping.
+
+```yaml
+H1:
+  checkpoint: runs/h1_k5/checkpoint.pt
+  training_data: data/train_1pct
+```
+
+The evaluator disables expression masking and builds a separate kNN graph for
+each evaluation split, restricted by study if configured. This is transductive
+inference from the supplied evaluation cohort and does not consult cell-type
+labels or training reference embeddings. Changing the evaluation cohort can
+change its refined embeddings. The H5AD stores the original embeddings in
+`X_H1_hgt` and the refined embeddings used for clustering in `X_H1`. The
+held-out check uses training dataset IDs from both C0 and H1.

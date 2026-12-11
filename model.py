@@ -32,11 +32,12 @@ def relations(config):
 
 
 class Cells(Dataset):
-    def __init__(self, counts, contexts, rows, adjacency, config, training=False, cell_keys=None):
+    def __init__(self, counts, contexts, rows, adjacency, config, training=False, cell_keys=None, normalize_visible=False):
         self.counts = counts
         self.contexts = contexts
         self.rows = rows
         self.cell_keys = cell_keys
+        self.normalize_visible = normalize_visible
         self.adjacency = adjacency
         self.config = config
         self.training = training
@@ -107,6 +108,15 @@ class Cells(Dataset):
         graph['gene'].num_nodes = len(local)
         graph['gene'].expression = torch.zeros(len(local), 1)
         graph['gene'].expression[:len(ids), 0] = torch.from_numpy(values)
+        if self.normalize_visible:
+            visible = np.ones(len(counts), dtype=bool)
+            visible[targets] = False
+            visible_counts = counts[visible]
+            if visible_counts.size:
+                graph['gene'].expression[np.flatnonzero(visible), 0] = torch.from_numpy(
+                    np.log1p(10000 * visible_counts / visible_counts.sum()).astype(np.float32)
+                )
+            graph['cell'].bank_row = torch.tensor([index])
         graph['gene'].expression[targets, 0] = 0
         graph['gene'].status = torch.full((len(local),), FUNCTIONAL, dtype=torch.long)
         graph['gene'].status[:len(ids)] = UNMASKED
@@ -188,8 +198,10 @@ class HGT(nn.Module):
                             batch['cell'].context, batch.edge_index_dict)
         owner = gene.batch[gene.is_target]
         target_id = gene.gene_id[gene.is_target]
-        predictions = self.decoder(torch.cat((cells[owner], self.gene_embedding(target_id)), -1))
-        return predictions.squeeze(-1), owner, target_id
+        return self.decode(cells, owner, target_id), owner, target_id
+
+    def decode(self, cells, owner, target_id):
+        return self.decoder(torch.cat((cells[owner], self.gene_embedding(target_id)), -1)).squeeze(-1)
 
 
 def per_cell_mean(values, owner, size):

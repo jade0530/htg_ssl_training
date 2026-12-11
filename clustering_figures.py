@@ -48,7 +48,7 @@ def plot_embedding(xy, metadata, composition, output):
 
 def comparison(metrics, output):
     metrics = metrics.set_index('model').reindex(
-        [method for method in ('PCA', 'C0', 'C1', 'C2', 'C3') if method in set(metrics.model)]
+        [method for method in ('PCA', 'C0', 'C1', 'C2', 'C3', 'H1') if method in set(metrics.model)]
     )
     x = np.arange(len(metrics))
     fig, ax = plt.subplots(figsize=(6.5, 4.0), layout='constrained')

@@ -20,6 +20,7 @@ from torch_geometric.loader import DataLoader
 import yaml
 
 from clustering_figures import comparison, plot_embedding
+from hierarchical import FrozenHierarchy, reference_groups
 from model import Cells, HGT, VARIANTS
 from prepare import reactome, write_json
 from train import context_encoding
@@ -53,7 +54,10 @@ def load_checkpoint(variant, spec, default_data, device):
     state = torch.load(path, map_location='cpu', weights_only=True)
     config = copy.deepcopy(state['config'])
     graph = config['graph']
-    if (graph['fi_mode'], graph['fi_relation_mode']) != VARIANTS[variant]:
+    hierarchical = config.get('hierarchical_encoder', {}).get('enabled', False)
+    if hierarchical != (variant == 'H1'):
+        raise ValueError(f'{variant} does not match the checkpoint hierarchy settings.')
+    if (graph['fi_mode'], graph['fi_relation_mode']) != VARIANTS['C0' if hierarchical else variant]:
         raise ValueError(f'{variant} graph settings do not match {path}.')
     training = Path(spec.get('training_data', default_data))
     hashes = state['input_hashes']
@@ -74,6 +78,8 @@ def load_checkpoint(variant, spec, default_data, device):
         if fi_info['sha256'] != state['fi']['sha256']:
             raise ValueError(f'{variant} FI file differs from its checkpoint.')
     model = HGT(len(genes), [len(values) + 2 for values in vocab.values()], config)
+    if hierarchical:
+        model = FrozenHierarchy(model, config)
     model.load_state_dict(state['model'], strict=True)
     config['mask']['enabled'] = False
     for augmentation in config['augmentation'].values():
@@ -113,7 +119,7 @@ def common_rows(counts, cells, methods, eval_genes, cfg):
 
 
 @torch.no_grad()
-def extract(counts, cells, rows, method, batch_size, device):
+def extract(counts, cells, rows, method, batch_size, device, return_original=False):
     config, model = method['config'], method['model']
     model.eval()
     mapping = method['mapping']
@@ -129,18 +135,31 @@ def extract(counts, cells, rows, method, batch_size, device):
             context[:, i] = cells[column].map(method['vocabulary'][column]).fillna(0).to_numpy()
     cell_keys = cells.soma_joinid.to_numpy(dtype=np.int64) if config.get('data', {}).get('train_fraction') is not None else None
     dataset = Cells(aligned, context, rows, method['adjacency'], config, cell_keys=cell_keys)
+    hgt = model.hgt if isinstance(model, FrozenHierarchy) else model
     embeddings = np.empty((len(rows), config['model']['hidden_dim']), dtype=np.float32)
     cursor = 0
     for batch in DataLoader(dataset, batch_size=batch_size, shuffle=False):
         batch = batch.to(device)
         genes = batch['gene']
-        vectors = model.encode(genes.gene_id, genes.expression, genes.status,
+        vectors = hgt.encode(genes.gene_id, genes.expression, genes.status,
                                batch['cell'].context, batch.edge_index_dict)
         stop = cursor + batch.num_graphs
         embeddings[cursor:stop] = vectors.cpu().numpy()
         cursor = stop
     if cursor != len(rows) or not np.isfinite(embeddings).all():
         raise ValueError('Embedding extraction returned incomplete or non-finite results.')
+    if isinstance(model, FrozenHierarchy):
+        groups = reference_groups(cells.iloc[rows], model.graph['neighbor_scope'],
+                                  model.graph.get('study_column', 'dataset_id'))
+        bank = model.build_bank(torch.as_tensor(embeddings, device=device), groups)
+        refined = np.empty_like(embeddings)
+        for start in range(0, len(rows), batch_size):
+            stop = min(start + batch_size, len(rows))
+            _, updated = model.encode(bank, torch.arange(start, stop))
+            refined[start:stop] = updated.cpu().numpy()
+        if not np.isfinite(refined).all():
+            raise ValueError('GraphSAGE returned non-finite embeddings.')
+        return (refined, embeddings) if return_original else refined
     return embeddings
 
 
@@ -246,7 +265,12 @@ def evaluate(cfg, output):
             embedding, pca_genes = expression_pca(counts[rows], pd.Index(genes.feature_id), methods, cfg)
         else:
             method['model'].to(device)
-            embedding = extract(counts, cells, rows, method, cfg['batch_size'], device)
+            if variant == 'H1':
+                embedding, original = extract(counts, cells, rows, method, cfg['batch_size'], device,
+                                              return_original=True)
+                result.obsm['X_H1_hgt'] = original
+            else:
+                embedding = extract(counts, cells, rows, method, cfg['batch_size'], device)
             method['model'].to('cpu')
         result.obsm[f'X_{variant}'] = embedding
         clustered, k = cluster(embedding, cfg, umap=True)
@@ -258,6 +282,9 @@ def evaluate(cfg, output):
                 'parameters': method['parameters'] if method else None,
                 'data_split': cfg['split'], 'evaluation_scope': scope,
                 'held_out_verified': bool(cfg['held_out']),
+                'encoder_reference_scope': (
+                    f"transductive_{method['model'].graph['neighbor_scope']}" if variant == 'H1' else ''
+                ),
                 'embedding_dim': embedding.shape[1], 'seed': cfg['seed'],
                 'metric': cfg['metric'], 'resolution': cfg['resolution'],
                 'neighbor_backend': cfg['neighbor_backend']}

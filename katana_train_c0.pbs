@@ -1,5 +1,5 @@
 #!/bin/bash
-#PBS -N HGT_C0
+#PBS -N C0_CancerV2_10x
 #PBS -l select=1:ncpus=4:mem=32gb:ngpus=1
 #PBS -l walltime=04:00:00
 #PBS -j oe
@@ -11,12 +11,14 @@ module load python/3.11.3
 source "$HOME/mne_ssl_env/bin/activate"
 set -u
 
-data="${TRAIN_DATA:-data/pilot}"
+data="${TRAIN_DATA:-data/cancer_v2/train_1pct}"
+subsets="${TRAIN_SUBSETS:-data/cancer_v2/shared_split/pilot_10x}"
+fraction="${TRAIN_FRACTION:-0.01}"
 config="${TRAIN_CONFIG:-config.yaml}"
 output="${TRAIN_OUTPUT:-runs/c0_${PBS_JOBID:?Missing PBS job ID}}"
 batch_size="${TRAIN_BATCH_SIZE:-8}"
 
-for path in train.py "$config" "$data/counts.npz" "$data/cells.csv" "$data/genes.csv" "$data/provenance.json"; do
+for path in train.py subsets.py "$config" "$data/counts.npz" "$data/cells.csv" "$data/genes.csv" "$data/provenance.json"; do
     if [[ ! -r "$path" ]]; then
         echo "Required file is missing or unreadable: $path" >&2
         exit 1
@@ -44,19 +46,21 @@ config["training"]["batch_size"] = batch_size
 Path(destination).write_text(yaml.safe_dump(config, sort_keys=False))
 PY
 
-echo "===== HGT SSL: C0 Baseline ====="
+python -u subsets.py cancer-v2 preflight "$subsets" --bundle "$data" --fraction "$fraction"
+
+echo "===== HGT SSL: Cancer v2 C0 Baseline ====="
 echo "Node: $(hostname)"
 echo "Start: $(date)"
 echo "Data: $data"
+echo "Subsets: $subsets"
+echo "Training fraction: $fraction"
 echo "Output: $output"
 echo "Batch size: $batch_size"
 python --version
 nvidia-smi
 
-set -- "$data" "$output" --config "$job_config" --variant C0 --device cuda
-if [[ -n "${TRAIN_FRACTION:-}" ]]; then
-    set -- "$@" --train-fraction "$TRAIN_FRACTION" --subsets "${TRAIN_SUBSETS:-data/subsets}"
-fi
+set -- "$data" "$output" --config "$job_config" --variant C0 --device cuda \
+    --train-fraction "$fraction" --subsets "$subsets"
 if [[ -n "${TRAIN_EPOCHS:-}" ]]; then
     set -- "$@" --epochs "$TRAIN_EPOCHS"
 fi

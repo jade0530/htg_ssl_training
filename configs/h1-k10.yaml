@@ -1,0 +1,15 @@
+hierarchical_encoder:
+  enabled: true
+  graph:
+    k_neighbors: 10
+    neighbor_scope: within_study
+    study_column: dataset_id
+    refresh_knn: false
+    query_block: 512
+    reference_block: 4096
+  gnn:
+    n_gnn: 1
+    hidden_dim: 128
+    residual_scale: 0.1
+  training:
+    mode: frozen_hgt
