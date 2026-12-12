@@ -58,8 +58,9 @@ def load_checkpoint(variant, spec, default_data, device):
     hierarchical = config.get('hierarchical_encoder', {}).get('enabled', False)
     if hierarchical != (variant == 'H1'):
         raise ValueError(f'{variant} does not match the checkpoint hierarchy settings.')
-    sparse_genes = graph.get('visible_gene_budget') is not None
-    if (sparse_genes != (variant == 'C0-B')
+    selection = graph.get('visible_gene_selection', 'random') if graph.get('visible_gene_budget') is not None else None
+    expected_selection = {'C0-B': 'random', 'C0-C': 'learned'}.get(variant)
+    if (selection != expected_selection
             or (graph['fi_mode'], graph['fi_relation_mode']) != VARIANTS['C0' if hierarchical else variant]):
         raise ValueError(f'{variant} graph settings do not match {path}.')
     training = Path(spec.get('training_data', default_data))

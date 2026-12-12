@@ -215,6 +215,32 @@ TRAIN_GRAD_ACCUM_STEPS=8 TRAIN_EPOCHS=1 TRAIN_MAX_STEPS=100 bash train_c0_local.
 The default is a new directory under `runs/`. Each DDP process needs its own
 host copy of the expression matrix, including for short training probes.
 
+To try the learned C0-C selector with the same data, 512-gene budget, and
+effective batch size of eight, start with a 100-update local probe.
+
+```bash
+TRAIN_VARIANT=C0-C TRAIN_BATCH_SIZE=1 TRAIN_GRAD_ACCUM_STEPS=8 \
+  TRAIN_EPOCHS=1 TRAIN_MAX_STEPS=100 bash train_c0_local.sh
+```
+
+For a matched early-stopping comparison, use the same configuration and data
+for both variants. Use the same validation interval and maximum optimizer
+steps, and give each run a separate output directory. The following example
+checks MSE every 500 optimizer updates and allows up to 5,000 updates.
+
+```bash
+TRAIN_VARIANT=C0-B TRAIN_OUTPUT=runs/c0b_early_stop \
+  TRAIN_EARLY_STOPPING=1 TRAIN_EARLY_STOP_PATIENCE=5 \
+  TRAIN_EARLY_STOP_MIN_RELATIVE_IMPROVEMENT=0.001 \
+  TRAIN_VALIDATION_EVERY_STEPS=500 TRAIN_MAX_OPTIMIZER_STEPS=5000 \
+  bash train_c0_local.sh
+```
+
+Repeat with `TRAIN_VARIANT=C0-C` and `TRAIN_OUTPUT=runs/c0c_early_stop`.
+Compare the best checkpoints and their `best_optimizer_step` in
+`training_summary.json`. Set `TRAIN_RESUME=1` with the same output directory,
+variant and settings to resume from the latest checkpoint after an interruption.
+
 Once per-cell predictions exist, use `python subsets.py cancer-v2 metrics
 scores.csv data/cancer_v2/shared_split_wu_holdout/pilot_10x/split_manifest.parquet metrics.csv
 --metrics mse` for both cell-weighted and study-macro metrics.

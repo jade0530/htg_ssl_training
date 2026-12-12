@@ -81,6 +81,12 @@ training:
   batch_size: 16  # Cells per device per forward pass.
   grad_accum_steps: 1
   max_epochs: 20
+  max_optimizer_steps: null
+  validation_every_steps: null  # Validate at epoch end when unset.
+  early_stopping:
+    enabled: false
+    patience: 5
+    min_relative_improvement: 0.001
   gradient_clip: 1.0
   mixed_precision: bf16
 

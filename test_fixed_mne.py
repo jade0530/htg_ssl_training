@@ -226,6 +226,103 @@ def test_c0b_training_persists_the_gene_budget(fixture, tmp_path):
     assert saved['config']['graph']['fi_mode'] == 'none'
 
 
+def test_c0c_hard_selection_and_scorer_gradients(fixture):
+    cfg, _ = fixture
+    cfg['graph'].update(fi_mode='none', fi_relation_mode='shared', visible_gene_budget=C0_B_GENE_BUDGET,
+                        visible_gene_selection='learned')
+    cfg['mask']['probability'] = .15
+    matrix = np.zeros((3, 700), dtype=np.int32)
+    matrix[0] = np.arange(1, 701)
+    matrix[1, :4] = [1, 2, 3, 4]
+    matrix[2, 5] = 1
+    counts = sparse.csr_matrix(matrix)
+    contexts = np.zeros((3, 2), dtype=np.int64)
+    learned = Cells(counts, contexts, range(3), {}, cfg)
+    random_cfg = copy.deepcopy(cfg)
+    random_cfg['graph'].pop('visible_gene_selection')
+    random = Cells(counts, contexts, range(3), {}, random_cfg)
+    graphs = [learned[i] for i in range(3)]
+    for i, graph in enumerate(graphs):
+        gene, cell = graph['gene'], graph['cell']
+        assert not torch.isin(gene.gene_id, cell.target_gene_id).any()
+        assert torch.equal(cell.target_gene_id, random[i]['cell'].target_gene_id)
+        assert torch.equal(cell.target_expression, random[i]['cell'].target_expression)
+    assert [graph['gene'].num_nodes for graph in graphs] == [595, 3, 0]
+    batch = Batch.from_data_list(graphs)
+    assert batch.stats[:, 6].tolist() == [513, 4, 1]
+    assert batch.stats[:, 7].tolist() == [1024, 6, 0]
+
+    model = HGT(counts.shape[1], [2, 2], cfg).eval()
+    selection, logits, encoded = [], [], []
+
+    def capture_logits(_, __, result):
+        result.retain_grad()
+        logits.append(result)
+
+    handles = [
+        model.gene_selector.register_forward_hook(lambda _, __, result: selection.append(result)),
+        model.gene_selector.score.register_forward_hook(capture_logits),
+        model.layers[0].register_forward_pre_hook(lambda _, args: encoded.append(args)),
+    ]
+    prediction, owner, target_ids = model(batch)
+    for handle in handles:
+        handle.remove()
+    selected, weights = selection[0]
+    assert torch.equal(weights, torch.ones_like(weights))
+    assert batch['gene'].batch[selected].bincount(minlength=3).tolist() == [512, 3, 0]
+    states, edges = encoded[0]
+    assert states['gene'].shape[0] == 515
+    assert torch.equal(edges[CG][0], batch['gene'].batch[selected])
+    assert torch.equal(edges[GC], edges[CG].flip(0))
+
+    loss = reconstruction_loss(prediction, batch['cell'].target_expression, owner, 3, cfg['loss'])
+    loss.backward()
+    for parameter in model.gene_selector.parameters():
+        assert parameter.grad is not None and torch.isfinite(parameter.grad).all()
+        assert torch.count_nonzero(parameter.grad) > 0
+    rejected = ~torch.isin(torch.arange(logits[0].numel()), selected)
+    assert torch.count_nonzero(logits[0].grad.flatten()[rejected]) > 0
+
+    # Feeding just the retained genes into the same HGT gives the exact same
+    # forward result. The selector's summary is used only to pick those genes.
+    reference = HGT(counts.shape[1], [2, 2], random_cfg).eval()
+    reference.load_state_dict({name: value for name, value in model.state_dict().items()
+                               if not name.startswith('gene_selector.')})
+    genes = batch['gene']
+    with torch.no_grad():
+        cell_embedding = reference.encode(genes.gene_id[selected], genes.expression[selected], genes.status[selected],
+                                          batch['cell'].context, edges)
+        torch.testing.assert_close(reference.decode(cell_embedding, owner, target_ids), prediction, rtol=0, atol=0)
+
+
+def test_c0c_checkpoint_restores_the_learned_selector(fixture, tmp_path):
+    from cluster_eval import load_checkpoint
+
+    cfg, _ = fixture
+    cfg['mask']['probability'] = .15
+    cfg['training'].update(max_epochs=1, batch_size=2)
+    genes = [f'gene-{i}' for i in range(650)]
+    rng = np.random.default_rng(42)
+    sizes = rng.integers(1, 20, size=(4, len(genes)))
+    values = sizes / sizes.sum(axis=1, keepdims=True)
+    sparse.save_npz(tmp_path / 'counts.npz', sparse.csr_matrix(values.astype(np.float32)))
+    pd.DataFrame({'feature_id': genes}).to_csv(tmp_path / 'genes.csv', index=False)
+    pd.DataFrame({'split': ['train'] * 2 + ['validation'] * 2,
+                  'dataset_id': ['a'] * 2 + ['b'] * 2}).to_csv(tmp_path / 'cells.csv', index=False)
+    (tmp_path / 'provenance.json').write_text('{"expression_layer": "normalized"}')
+    output = tmp_path / 'run'
+    history = run(tmp_path, output, cfg, 'C0-C', device_name='cpu')
+    assert history[0]['train']['mean_graph_stats']['nodes'] == 513
+    assert np.isfinite(history[0]['validation']['mse'])
+    spec = {'checkpoint': str(output / 'checkpoint.pt')}
+    method = load_checkpoint('C0-C', spec, tmp_path, 'cpu')
+    assert method['config']['graph']['visible_gene_selection'] == 'learned'
+    assert method['model'].gene_selector.budget == 512
+    assert not method['config']['mask']['enabled']
+    with pytest.raises(ValueError, match='graph settings'):
+        load_checkpoint('C0-B', spec, tmp_path, 'cpu')
+
+
 @pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason='Requires a CPU Gloo process group.')
 @pytest.mark.parametrize(('train_cells', 'batch_size', 'accum_steps'), [(8, 4, 1), (5, 2, 2)])
 def test_c0b_ddp_accumulation_matches_single_process(fixture, tmp_path, train_cells, batch_size, accum_steps):
@@ -296,6 +393,68 @@ def test_c0b_single_device_accumulation_and_step_limit(fixture, tmp_path):
     weights = torch.load(tmp_path / 'accumulated/checkpoint.pt', weights_only=True, map_location='cpu')['model']
     reference = torch.load(tmp_path / 'single/checkpoint.pt', weights_only=True, map_location='cpu')['model']
     torch.testing.assert_close(weights, reference, atol=3e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize('variant', ['C0-B', 'C0-C'])
+def test_step_early_stopping_and_mid_epoch_resume(fixture, tmp_path, monkeypatch, variant):
+    import train
+
+    cfg, data = fixture
+    sparse.save_npz(tmp_path / 'counts.npz', sparse.vstack([data.counts] * 11, format='csr'))
+    pd.DataFrame({'feature_id': list('ABCDEF')}).to_csv(tmp_path / 'genes.csv', index=False)
+    pd.DataFrame({'split': ['train'] * 20 + ['validation'] * 2, 'dataset_id': ['a'] * 20 + ['b'] * 2}).to_csv(
+        tmp_path / 'cells.csv', index=False)
+    (tmp_path / 'provenance.json').write_text('{}')
+    cfg['model']['dropout'] = .2
+    cfg['training'].update(max_epochs=4, batch_size=2, grad_accum_steps=2, validation_every_steps=2,
+                           max_optimizer_steps=4,
+                           early_stopping={'enabled': True, 'patience': 2, 'min_relative_improvement': .001})
+
+    validation_mse = iter([10.0, 9.995, 10.1])
+    original = train.epoch_metrics
+
+    def controlled_validation(model, loader, optimizer, *args, **kwargs):
+        result = original(model, loader, optimizer, *args, **kwargs)
+        if optimizer is None:
+            result['mse'] = next(validation_mse)
+        return result
+
+    monkeypatch.setattr(train, 'epoch_metrics', controlled_validation)
+    resumed_dir = tmp_path / 'resumed'
+    initial = run(tmp_path, resumed_dir, cfg, variant, device_name='cpu')
+    initial_summary = json.loads((resumed_dir / 'training_summary.json').read_text())
+    assert initial_summary['stop_reason'] == 'max_optimizer_steps'
+    assert initial_summary['checks_without_improvement'] == 1
+    assert initial_summary['epoch'] == 0 and initial_summary['updates_in_epoch'] == 4
+    assert initial_summary['best_optimizer_step'] == 4
+    cfg['training']['max_optimizer_steps'] = 12
+    resumed = run(tmp_path, resumed_dir, cfg, variant, device_name='cpu', resume=True)
+    assert resumed[:2] == initial
+    assert [record['optimizer_step'] for record in resumed] == [2, 4, 5, 6]
+    assert [record['optimizer_step'] for record in resumed if record['validation'] is not None] == [2, 4, 6]
+    assert [record['train']['cells'] for record in resumed] == [8, 8, 4, 4]
+    summary = json.loads((resumed_dir / 'training_summary.json').read_text())
+    assert summary['stop_reason'] == 'early_stopping'
+    assert summary['best_validation_mse'] == 9.995
+    assert summary['checks_without_improvement'] == 2
+    best = torch.load(resumed_dir / 'best_checkpoint.pt', weights_only=True, map_location='cpu')
+    latest = torch.load(resumed_dir / 'checkpoint.pt', weights_only=True, map_location='cpu')
+    assert best['progress']['optimizer_steps'] == 4
+    assert latest['progress']['optimizer_steps'] == 6
+    (resumed_dir / 'training_summary.json').unlink()
+    assert run(tmp_path, resumed_dir, cfg, variant, device_name='cpu', resume=True) == resumed
+    assert json.loads((resumed_dir / 'training_summary.json').read_text()) == summary
+
+    validation_mse = iter([10.0, 9.995, 10.1])
+    uninterrupted = tmp_path / 'uninterrupted'
+    run(tmp_path, uninterrupted, cfg, variant, device_name='cpu')
+    expected = torch.load(uninterrupted / 'checkpoint.pt', weights_only=True, map_location='cpu')
+    torch.testing.assert_close(latest['model'], expected['model'], rtol=0, atol=0)
+
+    validation_mse = iter([10.0, 9.0])
+    cfg['training']['max_optimizer_steps'] = 3
+    capped = run(tmp_path, tmp_path / 'capped', cfg, variant, device_name='cpu')
+    assert [record['optimizer_step'] for record in capped if record['validation'] is not None] == [2, 3]
 
 
 def test_metadata_selection_retains_nonmalignant_and_excludes_confirmed_gondal(tmp_path):

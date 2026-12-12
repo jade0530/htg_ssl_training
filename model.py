@@ -8,6 +8,7 @@ from torch.nn import functional as F
 from torch.utils.data import Dataset
 from torch_geometric.data import HeteroData
 from torch_geometric.nn import HGTConv
+from torch_geometric.utils import scatter
 
 from expression import log_expression
 
@@ -22,7 +23,7 @@ C0_B_GENE_BUDGET = 512
 VARIANTS = {
     'C0': ('none', 'shared'), 'C1': ('observed_only', 'shared'),
     'C2': ('expanded', 'shared'), 'C3': ('expanded', 'split'),
-    'C0-B': ('none', 'shared'),
+    'C0-B': ('none', 'shared'), 'C0-C': ('none', 'shared'),
 }
 
 
@@ -45,6 +46,10 @@ class Cells(Dataset):
         self.normalize_visible = normalize_visible
         self.expression_layer = expression_layer
         self.visible_gene_budget = config['graph'].get('visible_gene_budget')
+        selection = config['graph'].get('visible_gene_selection', 'random')
+        if selection not in {'random', 'learned'} or (selection == 'learned' and self.visible_gene_budget is None):
+            raise ValueError('Visible-gene selection must be random or learned, with a budget for learned selection.')
+        self.learned_selection = selection == 'learned'
         if self.visible_gene_budget is not None and (
                 type(self.visible_gene_budget) is not int or self.visible_gene_budget < 1
                 or config['graph']['fi_mode'] != 'none' or normalize_visible):
@@ -81,7 +86,7 @@ class Cells(Dataset):
             visible = np.ones(detected_count, dtype=bool)
             visible[targets] = False
             positions = np.flatnonzero(visible)
-            if len(positions) > self.visible_gene_budget:
+            if not self.learned_selection and len(positions) > self.visible_gene_budget:
                 # Keep the mask and context-dropout draws comparable to baseline C0.
                 sampler = np.random.default_rng([*seed, 1])
                 positions = np.sort(sampler.choice(positions, self.visible_gene_budget, replace=False))
@@ -158,16 +163,52 @@ class Cells(Dataset):
             graph['cell'].target_count = torch.tensor([len(target_ids)], dtype=torch.long)
         for edge_type, pairs in edge_lists.items():
             graph[edge_type].edge_index = torch.tensor(pairs, dtype=torch.long).reshape(-1, 2).T.contiguous()
+        nodes, edges = len(local), sum(map(len, edge_lists.values()))
+        if self.learned_selection:
+            # Report the graph consumed by HGT after model-side selection.
+            nodes = min(nodes, self.visible_gene_budget)
+            edges = 2 * nodes
         graph.stats = torch.tensor([[
             detected_count, len(neighbours), len(candidates), len(retained), observed_pairs,
-            len(retained) - observed_pairs, 1 + len(local),
-            sum(map(len, edge_lists.values())), 100 * len(retained) / max(1, len(candidates)),
+            len(retained) - observed_pairs, 1 + nodes, edges, 100 * len(retained) / max(1, len(candidates)),
         ]], dtype=torch.float64)
         return graph
 
 
 def mlp(inputs, hidden, outputs):
     return nn.Sequential(nn.Linear(inputs, hidden), nn.GELU(), nn.Linear(hidden, outputs))
+
+
+class LearnedGeneSelector(nn.Module):
+    def __init__(self, embedding_dim, budget):
+        super().__init__()
+        self.budget = budget
+        width = 32
+        self.project_gene = nn.Linear(embedding_dim + 1, width)
+        self.project_summary = nn.Linear(width, width, bias=False)
+        self.score = nn.Linear(width, 1, bias=False)
+
+    def forward(self, embeddings, expression, owners, num_cells):
+        features = self.project_gene(torch.cat((embeddings, expression), dim=-1))
+        summary = scatter(features.float(), owners, dim=0, dim_size=num_cells, reduce='mean')
+        scores = self.score(torch.tanh(features + self.project_summary(summary)[owners])).flatten().float()
+        counts = torch.bincount(owners, minlength=num_cells)
+        offsets = counts.cumsum(0) - counts
+
+        # Sort by descending score and then group by cell, preserving score order
+        # within each group. Ties retain the original gene order.
+        order = torch.argsort(scores.detach(), descending=True, stable=True)
+        order = order[torch.argsort(owners[order], stable=True)]
+        rank = torch.arange(len(order), device=owners.device) - offsets[owners[order]]
+        selected = order[rank < self.budget].sort().values
+
+        # The hard forward pass has unit weights. During backpropagation, use a
+        # centered sigmoid surrogate; rejected genes affect the per-cell center.
+        center = scatter(scores, owners, dim=0, dim_size=num_cells, reduce='mean')
+        chosen_owner = owners[selected]
+        soft = torch.sigmoid(scores[selected] - center[chosen_owner])
+        weights = 1 + (soft - soft.detach()) * (counts[chosen_owner] > self.budget)
+        return selected, weights
 
 
 class HGT(nn.Module):
@@ -200,6 +241,8 @@ class HGT(nn.Module):
                     gate.requires_grad_(False)
         self.dropout = nn.Dropout(model['dropout'])
         self.decoder = mlp(hidden + embedding, hidden, 1)
+        self.gene_selector = (LearnedGeneSelector(embedding, config['graph']['visible_gene_budget'])
+                              if config['graph'].get('visible_gene_selection') == 'learned' else None)
 
     def initialize(self, gene_id, expression, status, context):
         gene = self.gene_init(torch.cat((
@@ -211,7 +254,15 @@ class HGT(nn.Module):
         return {'cell': cell, 'gene': gene}
 
     def encode(self, gene_id, expression, status, context, edges):
+        if self.gene_selector is not None:
+            owners = edges[GC][1]
+            selected, weights = self.gene_selector(self.gene_embedding(gene_id), expression, owners, len(context))
+            gene_id, expression, status = gene_id[selected], expression[selected], status[selected]
+            cell_gene = torch.stack((owners[selected], torch.arange(len(selected), device=gene_id.device)))
+            edges = {CG: cell_gene, GC: cell_gene.flip(0)}
         states = self.initialize(gene_id, expression, status, context)
+        if self.gene_selector is not None:
+            states['gene'] = states['gene'] * weights.to(states['gene'].dtype).unsqueeze(-1)
         for layer, norms in zip(self.layers, self.norms):
             messages = layer(states, edges)
             has_input = {name: torch.zeros(len(state), dtype=torch.bool, device=state.device)

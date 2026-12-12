@@ -56,6 +56,21 @@ Sampling uses the experiment seed and cell ID, changes with the training
 epoch, and stays fixed for validation. Unmasked embedding extraction keeps
 the same budget. See the [Cancer v2 Katana workflow](cancer_v2/README.md#freeze-splits-and-prepare-the-50-pilot).
 
+`--variant C0-C` uses a learned scorer at the same 512-gene budget. A
+32-dimensional projection of each remaining gene's embedding and expression
+is mean-pooled per cell and used to contextualize its score. The scorer sees
+visible candidates after reconstruction targets are removed. HGT uses the
+hard top 512 per cell, with unit weights on the retained gene states. The
+mean-pooled summary is used only for scoring.
+
+During backpropagation, a straight-through approximation differentiates
+`sigmoid(score - mean_score_for_the_cell)` for retained genes in cells
+above the budget. Rejected candidates influence the per-cell mean. This
+provides a gradient to the scorer because the discrete ranks have no
+gradient. Cells within budget pass all visible genes through. The checkpoint
+stores the learned scorer, and frozen clustering uses model key `C0-C` to
+apply that same selector to unmasked inputs.
+
 The training objective is per-cell expression reconstruction, with MSE or Huber selected by YAML. The gene-mean reference uses training detections only, with a pooled detected-expression mean for unseen genes. GPU training uses CUDA BF16 autocast where supported and otherwise uses FP32. CPU training uses FP32.
 
 New bundles use the Census `X["normalized"]` layer by default. The graph
@@ -68,6 +83,30 @@ test holds visible features fixed and changes only the stored target to check
 for direct target access.
 
 `run.json` records configuration, parameter count, hashes, context vocabularies and provenance. `metrics.json` records MSE, MAE, the gene-mean reference, graph statistics, cell throughput and CUDA peak allocation when available. Use `--resume --epochs <total>` with the original run directory, inputs and configuration to continue from its most recent checkpoint. Training requires masking, while the graph constructor also supports unmasked inference graphs.
+
+### Early stopping and checkpoint selection
+
+Enable early stopping with `--early-stopping` or
+`training.early_stopping.enabled: true`. It monitors validation reconstruction
+MSE on the fixed validation masks. The defaults are five consecutive validation
+checks and a minimum relative MSE decrease of 0.001 (0.1%) to reset patience.
+`--early-stop-patience` and `--early-stop-min-relative-improvement` override
+these defaults.
+
+`--validation-every-steps` schedules checks by cumulative optimizer updates
+across epochs. With the setting omitted, validation runs at each epoch end.
+Training also validates at the final update when the epoch or optimizer budget
+ends between scheduled checks. `--max-optimizer-steps` caps total updates across
+the entire run. `--max-train-steps` is a separate per-epoch cap.
+
+Use `best_checkpoint.pt` for frozen evaluation and `checkpoint.pt` for resuming.
+Every new lowest validation MSE saves a best checkpoint, including decreases
+smaller than the threshold that resets patience. `training_summary.json`
+reports the best MSE, its optimizer step and the stopping reason. When checks
+are scheduled by step, `metrics.json` contains one row per training segment,
+with `validation: null` at an epoch boundary without a check. Resuming uses the
+same validation schedule, patience settings and inputs. The epoch and total
+update limits may be raised to continue a run that reached either limit.
 
 ## Sources
 

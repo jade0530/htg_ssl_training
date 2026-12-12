@@ -2,11 +2,14 @@
 import argparse
 from contextlib import nullcontext
 import copy
+from dataclasses import asdict, dataclass
 import hashlib
 from itertools import islice
 import json
+from math import ceil, isfinite
 import os
 from pathlib import Path
+from shutil import copyfile
 import time
 
 import numpy as np
@@ -27,6 +30,41 @@ from subsets import get_manifest_rows, manifest_path
 
 STATS = ('detected_genes', 'functional_neighbours', 'candidate_fi', 'retained_fi',
          'observed_fi', 'expansion_fi', 'nodes', 'directed_edges', 'candidate_retention_pct')
+
+
+@dataclass
+class TrainingProgress:
+    epoch: int = 0
+    updates_in_epoch: int = 0
+    optimizer_steps: int = 0
+    best_validation_mse: float | None = None
+    best_epoch: int | None = None
+    best_optimizer_step: int | None = None
+    patience_reference_mse: float | None = None
+    checks_without_improvement: int = 0
+    stop_reason: str | None = None
+
+    def record_validation(self, mse, epoch, min_relative_improvement):
+        if not isfinite(mse):
+            raise FloatingPointError('Non-finite validation reconstruction MSE.')
+        best = self.best_validation_mse is None or mse < self.best_validation_mse
+        if best:
+            self.best_validation_mse = mse
+            self.best_epoch = epoch
+            self.best_optimizer_step = self.optimizer_steps
+        reference = self.patience_reference_mse
+        if reference is None or (mse < reference and mse <= reference * (1 - min_relative_improvement)):
+            self.patience_reference_mse = mse
+            self.checks_without_improvement = 0
+        else:
+            self.checks_without_improvement += 1
+        return best
+
+
+def save_best_checkpoint(latest, best):
+    temporary = best.with_suffix('.tmp')
+    copyfile(latest, temporary)
+    temporary.replace(best)
 
 
 def context_encoding(cells, train_rows, fixed_vocabulary=None):
@@ -54,7 +92,8 @@ def gene_mean(counts, train_rows, expression_layer='raw'):
                                   where=seen > 0), dtype=torch.float32)
 
 
-def epoch_metrics(model, loader, optimizer, baseline, cfg, device, bank=None):
+def epoch_metrics(model, loader, optimizer, baseline, cfg, device, bank=None, *,
+                  batches=None, start_update=0, update_limit=None):
     training = optimizer is not None
     model.train(training)
     training_cfg = cfg['training']
@@ -71,6 +110,8 @@ def epoch_metrics(model, loader, optimizer, baseline, cfg, device, bank=None):
     # it across ranks. Forward the padding for DDP, with zero weight in loss and metrics.
     local_cells = len(range(rank, total_cells, world_size)) if training else len(loader.sampler)
     num_batches = min(len(loader), max_steps * accum_steps) if max_steps is not None else len(loader)
+    start_batch = start_update * accum_steps
+    end_batch = num_batches if update_limit is None else min(num_batches, start_batch + update_limit * accum_steps)
     bf16 = (device.type == 'cuda' and training_cfg['mixed_precision'] == 'bf16'
             and torch.cuda.is_bf16_supported())
     if device.type == 'cuda':
@@ -81,7 +122,8 @@ def epoch_metrics(model, loader, optimizer, baseline, cfg, device, bank=None):
     cells, targets, optimizer_steps = 0, 0, 0
     if training:
         optimizer.zero_grad(set_to_none=True)
-    for step, batch in enumerate(islice(loader, num_batches)):
+    batches = iter(loader) if batches is None else batches
+    for step, batch in enumerate(islice(batches, end_batch - start_batch), start=start_batch):
         size = min(batch.num_graphs, max(0, local_cells - step * loader.batch_size))
         if cfg['evaluation']['log_graph_statistics']:
             graph_stats += batch.stats[:size].sum(0).numpy()
@@ -189,10 +231,14 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
     if variant:
         graph = cfg['graph']
         graph['fi_mode'], graph['fi_relation_mode'] = VARIANTS[variant]
-        if variant == 'C0-B':
+        if variant in {'C0-B', 'C0-C'}:
             graph['visible_gene_budget'] = C0_B_GENE_BUDGET
         else:
             graph.pop('visible_gene_budget', None)
+        if variant == 'C0-C':
+            graph['visible_gene_selection'] = 'learned'
+        else:
+            graph.pop('visible_gene_selection', None)
     if not cfg['mask']['enabled']:
         raise ValueError('Training requires expression masking. Cells supports unmasked graphs for encoding.')
     graph, model, training = cfg['graph'], cfg['model'], cfg['training']
@@ -204,10 +250,24 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
         if type(value) is not int or value < 1:
             raise ValueError(f'{name} must be a positive integer.')
     max_train_steps = training.get('max_train_steps')
-    if max_train_steps is not None and (type(max_train_steps) is not int or max_train_steps < 1):
-        raise ValueError('max_train_steps must be a positive integer.')
+    max_optimizer_steps = training.get('max_optimizer_steps')
+    validation_interval = training.get('validation_every_steps')
+    for name, value in [('max_train_steps', max_train_steps), ('max_optimizer_steps', max_optimizer_steps),
+                        ('validation_every_steps', validation_interval)]:
+        if value is not None and (type(value) is not int or value < 1):
+            raise ValueError(f'{name} must be a positive integer.')
+    early_stopping = training.get('early_stopping', {})
+    stop_enabled = early_stopping.get('enabled', False)
+    patience = early_stopping.get('patience', 5)
+    relative_improvement = early_stopping.get('min_relative_improvement', .001)
+    if type(stop_enabled) is not bool or type(patience) is not int or patience < 1:
+        raise ValueError('Early stopping requires a boolean enabled flag and positive integer patience.')
+    if type(relative_improvement) not in (int, float) or not 0 <= relative_improvement < 1:
+        raise ValueError('min_relative_improvement must be in [0, 1).')
     hierarchy = cfg.get('hierarchical_encoder', {})
     h1 = hierarchy.get('enabled', False)
+    if h1 and (validation_interval is not None or max_optimizer_steps is not None):
+        raise ValueError('H1 refreshes reference banks by epoch. Use epoch-based validation and limits for H1.')
     if h1 and distributed:
         raise ValueError('Distributed training is available for the per-cell HGT variants. Run H1 with one process.')
     if h1 and (graph['fi_mode'] != 'none' or graph.get('visible_gene_budget') is not None
@@ -274,6 +334,7 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
         dist.broadcast_object_list(shared_hashes, src=0, device=device)
         hashes, = shared_hashes
     checkpoint = output / 'checkpoint.pt'
+    best_checkpoint = output / 'best_checkpoint.pt'
     state = torch.load(checkpoint, map_location='cpu', weights_only=True) if resume else None
     source = origin = None
     if h1:
@@ -316,6 +377,15 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
                   'torch': str(torch.__version__)}
     signature = copy.deepcopy(cfg)
     signature['training'].pop('max_epochs')
+    signature['training'].pop('max_optimizer_steps', None)
+    if validation_interval is None:
+        signature['training'].pop('validation_every_steps', None)
+    if stop_enabled:
+        signature['training']['early_stopping'] = {
+            'enabled': True, 'patience': patience, 'min_relative_improvement': relative_improvement,
+        }
+    else:
+        signature['training'].pop('early_stopping', None)
     if grad_accum_steps == 1:
         signature['training'].pop('grad_accum_steps', None)
     if not h1:
@@ -330,13 +400,29 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
     if rank == 0:
         output.mkdir(parents=True, exist_ok=resume)
     history = []
+    progress = TrainingProgress()
+    rng_states = None
     if resume:
         if (state['config'] != signature or state['input_hashes'] != hashes or state['fi'] != fi_info
                 or state.get('world_size', 1) != world_size):
-            raise ValueError('Resume requires the same inputs, FI, world size and configuration except max_epochs.')
+            raise ValueError('Resume requires the same inputs, FI, world size and settings except training limits.')
         network.load_state_dict(state['model'])
         optimizer.load_state_dict(state['optimizer'])
         history = state['history']
+        if 'progress' in state:
+            progress = TrainingProgress(**state['progress'])
+            rng_states = state.get('rng_states')
+            if rank == 0:
+                # The checkpoint is authoritative if a write was interrupted.
+                if progress.best_optimizer_step == progress.optimizer_steps:
+                    save_best_checkpoint(checkpoint, best_checkpoint)
+                write_json(output / 'metrics.json', history)
+                write_json(output / 'training_summary.json', asdict(progress))
+        else:
+            progress.epoch = len(history)
+            progress.optimizer_steps = sum(record['train'].get(
+                'optimizer_steps', ceil(record['train']['cells'] / provenance['effective_batch_size']))
+                for record in history)
     if rank == 0:
         write_json(output / 'run.json', {'config': cfg, 'context_vocabularies': vocabulary, **provenance})
     train_model = network
@@ -347,9 +433,10 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
             find_unused_parameters=True, gradient_as_bucket_view=True, broadcast_buffers=False)
         train_sampler = DistributedSampler(train_set, seed=seed)
         val_sampler = range(rank, len(val_set), world_size)
-    val_loader = DataLoader(val_set, batch_size=training['batch_size'], sampler=val_sampler)
+    val_loader = DataLoader(val_set, batch_size=training['batch_size'], sampler=val_sampler,
+                            generator=torch.Generator().manual_seed(seed))
     train_bank = val_bank = None
-    if h1 and len(history) < training['max_epochs']:
+    if h1 and progress.epoch < training['max_epochs']:
         graph_settings = hierarchy['graph']
         groups = {'scope': graph_settings['neighbor_scope'],
                   'study_column': graph_settings.get('study_column', 'dataset_id')}
@@ -358,7 +445,14 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
         ref_loader = DataLoader(train_set, batch_size=training['batch_size'])
         val_bank, val_bank_metrics = build_ssl_bank(network, val_loader, val_groups, device)
         refresh = graph_settings['refresh_knn']
-    for epoch in range(len(history), training['max_epochs']):
+    steps_per_epoch = ceil(len(train_set) / provenance['effective_batch_size'])
+    if max_train_steps is not None:
+        steps_per_epoch = min(max_train_steps, steps_per_epoch)
+    if progress.stop_reason == 'early_stopping':
+        return history
+    for epoch in range(progress.epoch, training['max_epochs']):
+        if max_optimizer_steps is not None and progress.optimizer_steps >= max_optimizer_steps:
+            break
         torch.manual_seed(seed + epoch * world_size + rank)
         train_set.epoch = epoch if not h1 or refresh else 0
         if h1 and (train_bank is None or refresh):
@@ -369,23 +463,70 @@ def run(data, output, cfg, variant=None, fi=None, device_name='auto', resume=Fal
         loader = DataLoader(train_set, batch_size=training['batch_size'], shuffle=train_sampler is None,
                             sampler=train_sampler,
                             generator=torch.Generator().manual_seed(seed + epoch))
-        train_scores = epoch_metrics(train_model, loader, optimizer, baseline, cfg, device, train_bank)
-        val_scores = epoch_metrics(network, val_loader, None, baseline, cfg, device, val_bank)
-        result = {'epoch': epoch + 1, 'train': train_scores, 'validation': val_scores}
-        if h1:
-            result['reference_banks'] = {'train': train_bank_metrics, 'validation': val_bank_metrics}
-        history.append(result)
-        if rank == 0:
-            temporary = checkpoint.with_suffix('.tmp')
-            torch.save({'config': signature, 'model': network.state_dict(), 'optimizer': optimizer.state_dict(),
-                        'history': history, 'input_hashes': hashes, 'fi': fi_info, 'world_size': world_size,
-                        'context_vocabularies': vocabulary,
-                        'training_datasets': sorted(set(train_datasets) | set(origin['training_datasets'])) if h1 else train_datasets,
-                        'c0_origin': origin}, temporary)
-            temporary.replace(checkpoint)
-            write_json(output / 'metrics.json', history)
-            print(f"epoch {epoch + 1}: train MSE {train_scores['mse']:.5f}, "
-                  f"validation MSE {val_scores['mse']:.5f}, parameters {parameters:,}", flush=True)
+        if progress.updates_in_epoch:
+            skip = progress.updates_in_epoch * grad_accum_steps
+            batches = iter(DataLoader(train_set, batch_sampler=islice(loader.batch_sampler, skip, None),
+                                      generator=loader.generator))
+            cpu_rng, cuda_rng = rng_states[rank]
+            torch.set_rng_state(cpu_rng)
+            if device.type == 'cuda' and cuda_rng is not None:
+                torch.cuda.set_rng_state(cuda_rng, device)
+        else:
+            batches = iter(loader)
+        while progress.epoch == epoch:
+            updates = steps_per_epoch - progress.updates_in_epoch
+            if validation_interval is not None:
+                updates = min(updates, validation_interval - progress.optimizer_steps % validation_interval)
+            if max_optimizer_steps is not None:
+                updates = min(updates, max_optimizer_steps - progress.optimizer_steps)
+            train_scores = epoch_metrics(train_model, loader, optimizer, baseline, cfg, device, train_bank,
+                                         batches=batches, start_update=progress.updates_in_epoch, update_limit=updates)
+            progress.optimizer_steps += train_scores['optimizer_steps']
+            progress.updates_in_epoch += train_scores['optimizer_steps']
+            if progress.updates_in_epoch == steps_per_epoch:
+                progress.epoch += 1
+                progress.updates_in_epoch = 0
+            budget_reached = progress.optimizer_steps == max_optimizer_steps
+            progress.stop_reason = ('max_optimizer_steps' if budget_reached else
+                                    'max_epochs' if progress.epoch == training['max_epochs'] else None)
+            val_scores = None
+            new_best = False
+            if (validation_interval is None or progress.optimizer_steps % validation_interval == 0
+                    or progress.stop_reason is not None):
+                val_scores = epoch_metrics(network, val_loader, None, baseline, cfg, device, val_bank)
+                new_best = progress.record_validation(val_scores['mse'], epoch + 1, relative_improvement)
+                if stop_enabled and progress.checks_without_improvement >= patience:
+                    progress.stop_reason = 'early_stopping'
+            result = {'epoch': epoch + 1, 'optimizer_step': progress.optimizer_steps,
+                      'train': train_scores, 'validation': val_scores}
+            if h1:
+                result['reference_banks'] = {'train': train_bank_metrics, 'validation': val_bank_metrics}
+            history.append(result)
+            rng_states = None
+            if progress.updates_in_epoch:
+                rng = (torch.get_rng_state(), torch.cuda.get_rng_state(device) if device.type == 'cuda' else None)
+                if distributed:
+                    rng_states = [None] * world_size
+                    dist.all_gather_object(rng_states, rng)
+                else:
+                    rng_states = [rng]
+            if rank == 0:
+                temporary = checkpoint.with_suffix('.tmp')
+                torch.save({'config': signature, 'model': network.state_dict(), 'optimizer': optimizer.state_dict(),
+                            'history': history, 'input_hashes': hashes, 'fi': fi_info, 'world_size': world_size,
+                            'context_vocabularies': vocabulary,
+                            'training_datasets': sorted(set(train_datasets) | set(origin['training_datasets'])) if h1 else train_datasets,
+                            'c0_origin': origin, 'progress': asdict(progress), 'rng_states': rng_states}, temporary)
+                temporary.replace(checkpoint)
+                if new_best:
+                    save_best_checkpoint(checkpoint, best_checkpoint)
+                write_json(output / 'metrics.json', history)
+                write_json(output / 'training_summary.json', asdict(progress))
+                validation = f", validation MSE {val_scores['mse']:.5f}" if val_scores is not None else ''
+                print(f"epoch {epoch + 1}, update {progress.optimizer_steps}: train MSE {train_scores['mse']:.5f}"
+                      f"{validation}, parameters {parameters:,}", flush=True)
+            if progress.stop_reason is not None:
+                return history
     return history
 
 
@@ -402,6 +543,13 @@ def main():
     parser.add_argument('--batch-size', type=int, help='Cells per device in one forward pass.')
     parser.add_argument('--grad-accum-steps', type=int, help='Microbatches per optimizer update.')
     parser.add_argument('--max-train-steps', type=int, help='Limit optimizer updates per epoch for a short probe.')
+    parser.add_argument('--max-optimizer-steps', type=int, help='Limit optimizer updates across the entire run.')
+    parser.add_argument('--validation-every-steps', type=int, help='Run validation at this optimizer-update interval.')
+    parser.add_argument('--early-stopping', action=argparse.BooleanOptionalAction,
+                        help='Stop when validation reconstruction MSE plateaus.')
+    parser.add_argument('--early-stop-patience', type=int, help='Validation checks without meaningful improvement.')
+    parser.add_argument('--early-stop-min-relative-improvement', type=float,
+                        help='Minimum relative decrease in validation MSE that resets patience.')
     parser.add_argument('--train-fraction', type=float)
     parser.add_argument('--subsets', type=Path)
     parser.add_argument('--hierarchy-config', type=Path, help='YAML containing the hierarchical_encoder settings.')
@@ -412,10 +560,15 @@ def main():
         cfg['hierarchical_encoder'] = yaml.safe_load(cli.hierarchy_config.read_text())['hierarchical_encoder']
     if cli.epochs is not None:
         cfg['training']['max_epochs'] = cli.epochs
-    for option in ('batch_size', 'grad_accum_steps', 'max_train_steps'):
+    for option in ('batch_size', 'grad_accum_steps', 'max_train_steps', 'max_optimizer_steps',
+                   'validation_every_steps'):
         value = getattr(cli, option)
         if value is not None:
             cfg['training'][option] = value
+    for key, value in [('enabled', cli.early_stopping), ('patience', cli.early_stop_patience),
+                       ('min_relative_improvement', cli.early_stop_min_relative_improvement)]:
+        if value is not None:
+            cfg['training'].setdefault('early_stopping', {})[key] = value
     if cli.train_fraction is not None:
         cfg['data']['train_fraction'] = cli.train_fraction
     if cli.subsets is not None:

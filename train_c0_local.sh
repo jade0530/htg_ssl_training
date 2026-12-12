@@ -25,7 +25,16 @@ data="${TRAIN_DATA:-data/cancer_v2/train_50pct_wu_holdout}"
 subsets="${TRAIN_SUBSETS:-data/cancer_v2/shared_split_wu_holdout/pilot_10x}"
 fraction="${TRAIN_FRACTION:-0.50}"
 config="${TRAIN_CONFIG:-config.yaml}"
-output="${TRAIN_OUTPUT:-runs/c0b_local_$(date +%Y%m%d_%H%M%S)_$$}"
+variant="${TRAIN_VARIANT:-C0-B}"
+case "$variant" in
+    C0-B) run_prefix=c0b ;;
+    C0-C) run_prefix=c0c ;;
+    *)
+        echo "TRAIN_VARIANT must be C0-B or C0-C." >&2
+        exit 2
+        ;;
+esac
+output="${TRAIN_OUTPUT:-runs/${run_prefix}_local_$(date +%Y%m%d_%H%M%S)_$$}"
 device="${TRAIN_DEVICE:-cuda}"
 gpu_count="${TRAIN_GPUS:-1}"
 accum_steps="${TRAIN_GRAD_ACCUM_STEPS:-1}"
@@ -86,7 +95,7 @@ if visible < requested:
 PY
 fi
 
-echo "===== HGT SSL: local Cancer v2 C0-B (K=512) ====="
+echo "===== HGT SSL: local Cancer v2 $variant (K=512) ====="
 echo "Data: $data"
 echo "Subsets: $subsets"
 echo "Training fraction: $fraction"
@@ -97,13 +106,38 @@ echo "Cells per process per forward pass: $batch_size"
 echo "Gradient accumulation steps: $accum_steps"
 echo "Effective batch size: $((batch_size * gpu_count * accum_steps))"
 
-args=("$data" "$output" --config "$config" --variant C0-B --device "$device"
+args=("$data" "$output" --config "$config" --variant "$variant" --device "$device"
       --train-fraction "$fraction" --subsets "$subsets" --batch-size "$batch_size" --grad-accum-steps "$accum_steps")
 if [[ -n ${TRAIN_EPOCHS:-} ]]; then
     args+=(--epochs "$TRAIN_EPOCHS")
 fi
 if [[ -n ${TRAIN_MAX_STEPS:-} ]]; then
     args+=(--max-train-steps "$TRAIN_MAX_STEPS")
+fi
+if [[ -n ${TRAIN_MAX_OPTIMIZER_STEPS:-} ]]; then
+    args+=(--max-optimizer-steps "$TRAIN_MAX_OPTIMIZER_STEPS")
+fi
+if [[ -n ${TRAIN_VALIDATION_EVERY_STEPS:-} ]]; then
+    args+=(--validation-every-steps "$TRAIN_VALIDATION_EVERY_STEPS")
+fi
+case "${TRAIN_EARLY_STOPPING:-}" in
+    1) args+=(--early-stopping) ;;
+    0) args+=(--no-early-stopping) ;;
+    '') ;;
+    *) echo "TRAIN_EARLY_STOPPING must be 0 or 1." >&2; exit 2 ;;
+esac
+if [[ -n ${TRAIN_EARLY_STOP_PATIENCE:-} ]]; then
+    args+=(--early-stop-patience "$TRAIN_EARLY_STOP_PATIENCE")
+fi
+if [[ -n ${TRAIN_EARLY_STOP_MIN_RELATIVE_IMPROVEMENT:-} ]]; then
+    args+=(--early-stop-min-relative-improvement "$TRAIN_EARLY_STOP_MIN_RELATIVE_IMPROVEMENT")
+fi
+if [[ ${TRAIN_RESUME:-0} == 1 ]]; then
+    if [[ -z ${TRAIN_OUTPUT:-} ]]; then
+        echo "Set TRAIN_OUTPUT to the existing run directory when resuming." >&2
+        exit 2
+    fi
+    args+=(--resume)
 fi
 if (( gpu_count > 1 )); then
     exec "$python_bin" -u -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node="$gpu_count" train.py "${args[@]}"
